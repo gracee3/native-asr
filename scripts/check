@@ -59,6 +59,7 @@ python3 -m py_compile scripts/lib/*.py
 ./tests/transcribe-smoke
 ./tests/cascade-smoke
 ./tests/cascade-wrapper-smoke
+./tests/models-provenance-unit
 ./tests/cascade-benchmark-unit
 ./tests/pipewire-loopback-unit
 ./tests/usability-smoke

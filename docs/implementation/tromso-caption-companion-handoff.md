@@ -196,11 +196,27 @@ and were not run.
 
 ## Next action
 
-WP2 is implemented and validated in the working tree (uncommitted). The
-accepted WP1 queue, cancellation, protocol, and PipeWire authority boundaries
-were not reopened. Next: supervisory review of the complete WP2 diff, then a
-focused commit on `feature/tromso-caption-companion`. After WP2 acceptance
-the next package is WP3 (correction/durable journal), not a pull request.
+WP2 is accepted at `9cb779c` on `feature/tromso-caption-companion`. WP3
+(correction/durable journal) is implemented in the working tree, uncommitted,
+pending Codex acceptance.
+
+WP3 behavior: `scripts/models provenance` emits the strict versioned
+contract (header plus one 7-field record per alias) only after every alias
+verifies; `scripts/cascade` binds audited sessions to it and the cascade
+validates it before any audit staging, failing closed with no published
+destination and no private staging left behind. Audits are private (700/600),
+atomic, and no-overwrite. Graceful failures and cancellation remove the
+staging directory; an abrupt SIGKILL of the supervisor's process group can
+leave exactly one private staging directory behind as recoverable evidence,
+never a published audit. `tests/cascade-smoke` covers the crash path with a
+failure-safe scoped EXIT trap that kills/reaps/closes and cleans the workspace
+itself, restoring the original workspace-only trap after the assertions.
+
+Focused gates: `tests/cascade-smoke`, `tests/cascade-wrapper-smoke`,
+`tests/models-provenance-unit`, and `git diff --check` all pass.
+
+The untracked user guide `docs/Project-Tromso-Bootcamp-Guide.md` was read in
+full and preserved untouched; it governs WP4.
 
 No credentials, production audio/transcripts, model weights, or private audit
 artifacts have been added. Nothing has been pushed or merged.

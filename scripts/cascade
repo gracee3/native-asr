@@ -10,6 +10,7 @@ ffmpeg_bin=${FFMPEG_BIN:-ffmpeg}
 pw_record_bin=${PW_RECORD_BIN:-pw-record}
 timeout_bin=${TIMEOUT_BIN:-timeout}
 verify_models_bin=${NATIVE_ASR_VERIFY_MODELS_BIN:-$repo_root/scripts/verify-models}
+models_bin=${NATIVE_ASR_MODELS_BIN:-$repo_root/scripts/models}
 image=${NATIVE_ASR_NEMO_IMAGE:-asr-nemo-speech}
 ready_timeout_seconds=${NATIVE_ASR_CASCADE_READY_TIMEOUT_SECONDS:-180}
 
@@ -161,6 +162,23 @@ if [[ -n $audit ]]; then
   audit_parent=$(realpath -e -- "$audit_parent")
   docker_args+=(--mount "type=bind,src=$audit_parent,dst=/audit")
   cascade_args+=(--audit "/audit/$audit_name")
+  # Bind the audit to verified model provenance. The model gate re-verifies
+  # both aliases and emits the strict versioned contract; the cascade
+  # validates it and fails closed, so an audited session never publishes
+  # without authoritative provenance. Capture the output in an assignment so
+  # a nonzero exit from the provenance command is never lost to process
+  # substitution.
+  provenance_output=''
+  if ! provenance_output=$("$models_bin" provenance \
+      nemo:nemotron-streaming-en nemo:parakeet-tdt-v3); then
+    die 'model provenance verification failed'
+  fi
+  provenance_lines=()
+  mapfile -t provenance_lines <<< "$provenance_output"
+  ((${#provenance_lines[@]} == 3)) || die 'model provenance contract is malformed'
+  for line in "${provenance_lines[@]}"; do
+    cascade_args+=(--model-provenance-record "$line")
+  done
 fi
 
 docker_args+=("$image" cascade "${cascade_args[@]}")

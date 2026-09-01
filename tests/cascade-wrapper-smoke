@@ -11,6 +11,23 @@ cat > "$work/bin/verify" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$1" >> "$CASCADE_VERIFY_LOG"
 EOF
+# The host bridge shells out to the real scripts/models for the provenance
+# contract. Point it at a deterministic fake that emits the strict versioned
+# lines so the wrapper can be exercised without installed model weights.
+cat > "$work/models-bin" <<'EOF'
+#!/usr/bin/env bash
+if [[ ${1:-} == provenance ]]; then
+  printf '%s\n' 'native-asr-model-provenance|1'
+  printf '%s\n' 'fake-nemotron|nemo:nemotron-streaming-en|nemo-speech|https://example.invalid/nemotron|rev-nemo|nemo-speech/nemotron-streaming-en/nemotron.q8_0.gguf|d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d'
+  printf '%s\n' 'fake-parakeet|nemo:parakeet-tdt-v3|nemo-speech|https://example.invalid/parakeet|rev-parakeet|nemo-speech/parakeet-tdt-v3/parakeet.q8_0.gguf|e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e'
+  # A tool that prints the contract and then fails must not be accepted:
+  # the wrapper captures the output in an assignment and checks its status.
+  [[ ${CASCADE_MODELS_BIN_FAIL:-false} == true ]] && exit 7
+  exit 0
+fi
+exit 0
+EOF
+chmod +x "$work/models-bin"
 cat > "$work/bin/docker" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$CASCADE_DOCKER_LOG"
@@ -107,6 +124,7 @@ chmod +x "$work/bin/verify" "$work/bin/docker" "$work/bin/ffmpeg" \
 
 export NATIVE_ASR_MODELS=$work/models
 export NATIVE_ASR_VERIFY_MODELS_BIN=$work/bin/verify
+export NATIVE_ASR_MODELS_BIN=$work/models-bin
 export DOCKER_BIN=$work/bin/docker
 export FFMPEG_BIN=$work/bin/ffmpeg
 export PW_RECORD_BIN=$work/bin/pw-record
@@ -142,6 +160,12 @@ grep -Fqx "type=bind,src=$work/models/nemo-speech,dst=/models,readonly" "$work/d
 ! grep -Fqx -- '-re' "$work/ffmpeg.log"
 grep -Fqx -- '--pace' "$work/docker.log"
 grep -Fqx '/audit/file.audit' "$work/docker.log"
+# The host bridge passes the verified provenance contract as repeated
+# arguments (header plus two records), never as a mounted file.
+grep -Fqx -- '--model-provenance-record' "$work/docker.log"
+grep -Fqx 'native-asr-model-provenance|1' "$work/docker.log"
+grep -Fqx 'fake-nemotron|nemo:nemotron-streaming-en|nemo-speech|https://example.invalid/nemotron|rev-nemo|nemo-speech/nemotron-streaming-en/nemotron.q8_0.gguf|d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d' "$work/docker.log"
+grep -Fqx 'fake-parakeet|nemo:parakeet-tdt-v3|nemo-speech|https://example.invalid/parakeet|rev-parakeet|nemo-speech/parakeet-tdt-v3/parakeet.q8_0.gguf|e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e' "$work/docker.log"
 [[ $(sed -n '1p' "$work/order.log") == docker-start ]]
 [[ $(sed -n '2p' "$work/order.log") == docker-ready ]]
 [[ $(sed -n '3p' "$work/order.log") == conversion-start ]]
@@ -278,6 +302,19 @@ set -e
 [[ $stubborn_status == 130 ]]
 ! kill -0 "$(< "$work/docker.pid")" 2>/dev/null
 ! kill -0 "$(< "$work/capture.pid")" 2>/dev/null
+
+# A provenance tool that prints the full contract and then exits nonzero must
+# be rejected: the wrapper captures the output in an assignment and checks its
+# status, so the nonzero exit is never lost to process substitution.
+if CASCADE_MODELS_BIN_FAIL=true \
+    "$repo_root/scripts/cascade" file "$work/audio.wav" --jsonl \
+    --audit "$work/prov-fail.audit" \
+    > "$work/prov-fail.stdout" 2> "$work/prov-fail.stderr"; then
+  printf '%s\n' 'expected failing provenance tool to be rejected' >&2
+  exit 1
+fi
+grep -Fq 'model provenance verification failed' "$work/prov-fail.stderr"
+[[ ! -e $work/prov-fail.audit ]]
 
 if find "$work/tmp" -mindepth 1 -maxdepth 1 -print -quit | grep -q .; then
   printf '%s\n' 'cascade runtime directory was not cleaned up' >&2

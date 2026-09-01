@@ -23,6 +23,7 @@ Usage:
   scripts/models fetch --runtime RUNTIME
   scripts/models fetch --all
   scripts/models verify [MODEL_ALIAS...]
+  scripts/models provenance MODEL_ALIAS...
 
 Environment:
   NATIVE_ASR_MODELS          model root (default: /data/models)
@@ -413,6 +414,28 @@ cmd_verify() {
   return "$status"
 }
 
+# Emit the strict versioned provenance contract for the given aliases.
+# Two-pass: every alias is resolved and verified quietly first, and only after
+# the whole set verifies is the header plus one pipe-delimited record per alias
+# written. A consumer therefore never observes a partial contract.
+cmd_provenance() {
+  (($# > 0)) || die 'provenance requires at least one model alias'
+  local -a lines=()
+  local alias line
+  for alias in "$@"; do
+    line=$(record_for_alias "$alias") || die "unknown model alias: $alias"
+    verify_record "$line" true >/dev/null || die "model failed verification: $alias"
+    lines+=("$line")
+  done
+  local artifact_id runtime source revision destination sha
+  printf '%s\n' 'native-asr-model-provenance|1'
+  for line in "${lines[@]}"; do
+    IFS='|' read -r artifact_id alias runtime _ source revision _ destination sha _ _ _ _ <<< "$line"
+    printf '%s|%s|%s|%s|%s|%s|%s\n' \
+      "$artifact_id" "$alias" "$runtime" "$source" "$revision" "$destination" "$sha"
+  done
+}
+
 require_manifest
 command=${1:-}
 [[ -n $command ]] || { usage; exit 2; }
@@ -422,6 +445,7 @@ case $command in
   path) (($# == 0)) || die 'path takes no arguments'; printf '%s\n' "$models_root" ;;
   fetch) cmd_fetch "$@" ;;
   verify) cmd_verify "$@" ;;
+  provenance) cmd_provenance "$@" ;;
   -h|--help|help) usage ;;
   *)
     # Convenience compatibility: scripts/models MODEL_ALIAS

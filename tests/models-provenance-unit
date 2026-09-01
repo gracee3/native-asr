@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+work=$(mktemp -d "${TMPDIR:-/tmp}/native-asr-models-prov.XXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+
+# A minimal lockfile with the two cascade aliases so the provenance
+# subcommand can be exercised without installed model weights.
+cat > "$work/models.lock" <<'EOF'
+# native-asr model artifact lock, schema 1
+nemo-nemotron-streaming-en-q8|nemo:nemotron-streaming-en|nemo-speech|Nemotron|https://example.invalid/nemotron|rev-nemo|nemotron.q8_0.gguf|nemo-speech/nemotron-streaming-en/nemotron.q8_0.gguf|d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d|NVIDIA-Open-Model-License|file||
+nemo-parakeet-tdt-v3-q8|nemo:parakeet-tdt-v3|nemo-speech|Parakeet|https://example.invalid/parakeet|rev-parakeet|parakeet.q8_0.gguf|nemo-speech/parakeet-tdt-v3/parakeet.q8_0.gguf|e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e|CC-BY-4.0|file||
+EOF
+
+export NATIVE_ASR_REPO_ROOT=$repo_root
+export NATIVE_ASR_MODEL_MANIFEST=$work/models.lock
+export NATIVE_ASR_MODELS=$work/models
+export NATIVE_ASR_CACHE=$work/cache
+
+# Missing model: verification fails closed and nothing is emitted, so a
+# consumer never observes a partial contract.
+if "$repo_root/scripts/models" provenance nemo:nemotron-streaming-en nemo:parakeet-tdt-v3 \
+    > "$work/missing.out" 2> "$work/missing.err"; then
+  printf '%s\n' 'expected missing model to fail' >&2
+  exit 1
+fi
+[[ ! -s $work/missing.out ]] || { printf '%s\n' 'unexpected output on failure' >&2; exit 1; }
+grep -Fq 'model failed verification' "$work/missing.err"
+
+# Present and valid: quiet verification, strict versioned contract on stdout.
+mkdir -p "$work/models/nemo-speech/nemotron-streaming-en" \
+  "$work/models/nemo-speech/parakeet-tdt-v3"
+printf 'nemotron' > "$work/models/nemo-speech/nemotron-streaming-en/nemotron.q8_0.gguf"
+printf 'parakeet' > "$work/models/nemo-speech/parakeet-tdt-v3/parakeet.q8_0.gguf"
+# The lockfile sha256 must match the on-disk digest for verification to pass.
+nemo_sha=$(sha256sum "$work/models/nemo-speech/nemotron-streaming-en/nemotron.q8_0.gguf" | awk '{print $1}')
+para_sha=$(sha256sum "$work/models/nemo-speech/parakeet-tdt-v3/parakeet.q8_0.gguf" | awk '{print $1}')
+sed -i "s/d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d/$nemo_sha/" "$work/models.lock"
+sed -i "s/e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e/$para_sha/" "$work/models.lock"
+
+"$repo_root/scripts/models" provenance nemo:nemotron-streaming-en nemo:parakeet-tdt-v3 \
+  > "$work/provenance.out"
+# Exactly the header plus two 7-field records, in alias order, quiet on stderr.
+[[ $(wc -l < "$work/provenance.out") -eq 3 ]]
+[[ $(sed -n '1p' "$work/provenance.out") == 'native-asr-model-provenance|1' ]]
+awk -F'|' 'NR > 1 && NF != 7 { exit 1 }' "$work/provenance.out"
+[[ $(sed -n '2p' "$work/provenance.out" | cut -d'|' -f2) == 'nemo:nemotron-streaming-en' ]]
+[[ $(sed -n '3p' "$work/provenance.out" | cut -d'|' -f2) == 'nemo:parakeet-tdt-v3' ]]
+[[ $(sed -n '2p' "$work/provenance.out" | cut -d'|' -f3) == 'nemo-speech' ]]
+[[ $(sed -n '3p' "$work/provenance.out" | cut -d'|' -f7) == "$para_sha" ]]
+
+# Unknown alias fails closed.
+if "$repo_root/scripts/models" provenance nemo:unknown > "$work/unknown.out" 2> "$work/unknown.err"; then
+  printf '%s\n' 'expected unknown alias to fail' >&2
+  exit 1
+fi
+grep -Fq 'unknown model alias' "$work/unknown.err"
+
+printf '%s\n' 'models provenance unit: ok'
