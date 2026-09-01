@@ -88,11 +88,119 @@ the intended companion-ready backpressure semantics but is a behavior change
 from the prior unbounded queue. Live PipeWire/model gates remain separate and
 were not run.
 
+## WP2 — live companion controls (acceptance-ready, uncommitted)
+
+Scope: bounded snapshot projection and keyboard-oriented pause/resume,
+deliberate clear, pinning, selected-text copy, and visible reset/degraded
+states. Pause is a graceful stop that retains the session `Handle` and
+receiver, drains the wrapper's final canonical events, and transitions to
+`Paused` only after a clean `Exited`; it never sends `Cancel`. Resume
+revalidates the selected PipeWire identity and starts a new session
+generation, resetting the `Validator` and `Transcript` so the new session's
+canonical stream is the only source of truth. The pin is a UI projection that
+survives clears and session boundaries. Clipboard failures remain visible.
+
+Changes (all in `tui/src`):
+
+- `app.rs`: new `State::Pausing` and `State::Paused`. `pause()` sets
+  `pause_requested` and `State::Pausing`, then calls `handle.graceful_stop()`
+  (never `cancel`). The `Exited` handler transitions to `Paused` (retaining
+  the transcript) when `pause_requested` is set and the exit is clean,
+  otherwise to `Completed`. `resume()` is only valid from `Paused` and calls
+  `start()`, which resets the validator/transcript. `clear_transcript()`,
+  `pin_candidate()`, and `copy_selected()` are only offered while `Paused`.
+  New `PinnedSegment` and `CopyStatus` types. `copy_selected()` prefers the
+  pin, falls back to the newest committed segment, and always surfaces the
+  outcome (copied character count or a visible failure). When the selected
+  source disappears or changes during `start()` revalidation, the app
+  transitions to `Idle` via `source_invalidated()` (retaining the pin,
+  setting an explicit error, clearing `pause_requested`) so the source
+  selector is visible and the user can pick a replacement. `reset_to_idle()`
+  also clears `pause_requested` to prevent a stale pause intent from
+  converting an unrelated future exit into a Paused state.
+- `clipboard.rs` (new): injectable `Clipboard` trait. `HostClipboard` shells
+  out to a fixed utility chain (`wl-copy`, `xclip`, `xsel`, `pbcopy`); the
+  transcript text is written to the utility's piped stdin (never a process
+  argument) in a bounded writer thread so a non-reading child cannot block
+  the UI beyond the shared deadline. The writer thread's `JoinHandle` is
+  retained and joined deterministically on every path (success, write error,
+  or deadline timeout) so no detached writer survives. Each utility is
+  spawned in its own Unix process group (`process_group(0)`). On timeout, a
+  stdin write failure, or a wait failure the whole group is terminated
+  (SIGTERM → fixed 50ms grace → SIGKILL) and the leader reaped with a
+  blocking `child.wait()` (stderr ownership does not affect `wait()`). On
+  normal leader exit, the still-existing process group is signaled
+  (SIGTERM/SIGKILL) before joining the stderr drainer, so a forked
+  descendant holding the pipe open cannot make the join block. The stderr
+  drainer is joined directly (deterministic, no abandoned threads) after the
+  group was signaled/terminated before the join. The fallback loop checks the
+  shared deadline before spawning each utility and breaks immediately if it
+  has passed, so a
+  wedged utility cannot restart the budget. `with_utilities` lets tests point
+  at deterministic fake scripts without a desktop session.
+- `spawn.rs` (new): shared `spawn_with_etxtbsy_retry` helper. The WP1
+  `ETXTBSY` (raw OS error 26) retry — which occurs when the executable is
+  open for writing — is extracted from `session.rs` into one place and reused
+  by both the session spawn path and the clipboard utility spawn path, so the
+  retry policy is defined exactly once. This fixes a parallel-suite flake
+  where a freshly written fake clipboard executable was spawned while another
+  test thread still held it open for writing.
+- `session.rs`: the local `spawn_with_etxtbsy_retry` and its constants are
+  removed in favor of the shared `crate::spawn` helper; behavior is unchanged.
+- `ui.rs`: renders the pinned segment (with a degraded marker), the copy
+  status (copied character count or a visible failure), and the paused
+  control hints. New snapshot test
+  `snapshots_paused_pin_copy_and_clear_states`.
+
+Test repairs (WP2 tree): the `model_final_event` helper now takes separate
+contiguous `sequence` and `segment` arguments so the validator's contiguous
+sequence and contiguous segment invariants both hold. `pause_isolates_late_
+events_from_the_old_session` resets the `Validator` when installing the new
+session's receiver (matching `start()`), so the new session's sequence-0
+event is admitted. `clear_is_deliberate_and_only_while_paused` drives the
+real `Pausing` → clean `Exited` → `Paused` transition rather than assuming an
+instant pause. The clipboard `writes_exact_text_to_stdin_and_succeeds` fake
+restores a single `cat > out` (the prior two-`cat` form consumed the piped
+stdin on the first `cat` and left the second with no input). The UI snapshot
+clears the pin before asserting the "Waiting for speech…" line, since a live
+pin is always rendered and would otherwise suppress the waiting line.
+
+Validation: `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D
+warnings`, and `cargo test --locked` (42 unit + 1 PTY) pass. `git diff
+--check` is clean. `just check` passes all Rust/clippy/fmt and the early
+shell smoke suites, then fails at `tests/usability-smoke` with `MISSING tool
+ffmpeg` — the documented host baseline (ffmpeg absent), unchanged from the
+pre-WP1 baseline.
+
+Clipboard regression tests (8 total): `writes_exact_text_to_stdin_and_
+succeeds`, `passes_fixed_args_and_reports_nonzero_failure`,
+`surfaces_stderr_on_failure`, `kills_a_wedged_utility_at_the_deadline`
+(replaced the prior `sleep 30` form with `sleep 2` so no long-lived process
+survives), `total_fallback_chain_respects_single_deadline` (two wedged
+utilities; the deadline check prevents the second from spawning, so total
+time is ~one 500ms budget + cleanup, asserted < 900ms),
+`no_surviving_descendant_after_timeout` (records the forked descendant PID
+to a file and asserts `kill(pid, 0)` yields ESRCH after the group kill),
+`leader_exit_with_descendant_holding_stderr_is_bounded` (leader exits 0
+while a background `sleep 2` holds stderr; the group is signaled before
+joining the drainer and copy returns Ok in bounded time), and
+`large_input_to_nonreader_is_bounded_by_deadline` (256 KiB input to a
+non-reading child; the bounded writer thread hits the deadline, the group
+is terminated, and the writer is joined before returning).
+
+Remaining risk: pause is a graceful stop, so a wedged wrapper that never
+reaches a clean exit keeps the app in `Pausing` until the user hard-cancels
+(`x`) or quits; this is the intended no-cancel-on-pause semantics but means a
+stuck pause is not auto-recovered. Live PipeWire/model gates remain separate
+and were not run.
+
 ## Next action
 
-Assign WP2 only: live companion controls and bounded snapshot projection. The
+WP2 is implemented and validated in the working tree (uncommitted). The
 accepted WP1 queue, cancellation, protocol, and PipeWire authority boundaries
-must not be reopened without concrete regression evidence.
+were not reopened. Next: supervisory review of the complete WP2 diff, then a
+focused commit on `feature/tromso-caption-companion`. After WP2 acceptance
+the next package is WP3 (correction/durable journal), not a pull request.
 
 No credentials, production audio/transcripts, model weights, or private audit
 artifacts have been added. Nothing has been pushed or merged.

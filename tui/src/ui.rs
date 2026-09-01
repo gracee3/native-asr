@@ -114,6 +114,20 @@ fn render_sources(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_transcript(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = Vec::new();
+    if let Some(pinned) = &app.pinned {
+        let marker = if pinned.degraded {
+            Span::styled(
+                "⌖ pinned ! degraded ",
+                styled(app, Color::Magenta).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                "⌖ pinned ",
+                styled(app, Color::Magenta).add_modifier(Modifier::BOLD),
+            )
+        };
+        lines.push(Line::from(vec![marker, Span::raw(&pinned.text)]));
+    }
     for segment in &app.transcript.committed {
         if segment.degraded {
             lines.push(Line::from(vec![
@@ -184,12 +198,21 @@ fn metrics(app: &App) -> String {
         .last_degradation_reason
         .as_deref()
         .unwrap_or("—");
+    let copy = match &app.copy_status {
+        Some(crate::app::CopyStatus::Copied { characters }) => {
+            format!("\ncopied {characters} characters")
+        }
+        Some(crate::app::CopyStatus::Failed { error }) => {
+            format!("\ncopy failed: {error}")
+        }
+        None => String::new(),
+    };
     let error = app
         .error
         .as_deref()
         .map_or(String::new(), |value| format!("\n{value}"));
     format!(
-        "partial {partial} · commit {commit} · pending {} · degraded {} · last reason {reason}{error}",
+        "partial {partial} · commit {commit} · pending {} · degraded {} · last reason {reason}{copy}{error}",
         app.transcript.pending.len(),
         app.transcript.degraded_count,
     )
@@ -199,9 +222,12 @@ fn controls(app: &App) -> &'static str {
     match app.state {
         State::Idle => "↑/↓ or j/k select · r refresh · a audit · Enter/s start · q quit",
         State::Listening => {
-            "s graceful stop · x hard cancel · q stop and quit · Ctrl-C cancel and quit"
+            "p pause · s graceful stop · x hard cancel · q stop and quit · Ctrl-C cancel and quit"
         }
-        State::Loading | State::Stopping | State::Cancelling => {
+        State::Paused => {
+            "p resume · n pin candidate · c clear transcript · m copy selected · q quit"
+        }
+        State::Loading | State::Stopping | State::Pausing | State::Cancelling => {
             "x hard cancel · q stop and quit · Ctrl-C cancel and quit"
         }
         State::Completed | State::Failed => "Esc return · q quit",
@@ -331,6 +357,44 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_paused_pin_copy_and_clear_states() {
+        let mut app = App::new(false);
+        app.state = State::Paused;
+        app.pinned = Some(crate::app::PinnedSegment {
+            segment_id: 1,
+            text: "pinned words".to_owned(),
+            degraded: false,
+            degradation_reason: None,
+        });
+        app.transcript.committed.push(TextSegment {
+            segment_id: 2,
+            text: "committed words".to_owned(),
+            degraded: false,
+            degradation_reason: None,
+        });
+        app.copy_status = Some(crate::app::CopyStatus::Copied { characters: 12 });
+        let (text, colors) = rendered(&app, 90, 24);
+        assert!(text.contains("⌖ pinned pinned words"));
+        assert!(text.contains("copied 12 characters"));
+        assert!(text.contains("p resume · n pin candidate · c clear transcript · m copy selected"));
+        assert!(colors.contains(&Color::Magenta));
+
+        // A copy failure must be visible, not swallowed.
+        app.copy_status = Some(crate::app::CopyStatus::Failed {
+            error: "clipboard unavailable".to_owned(),
+        });
+        let (text, _) = rendered(&app, 90, 24);
+        assert!(text.contains("copy failed: clipboard unavailable"));
+
+        // A cleared transcript while paused shows the waiting line.
+        app.copy_status = None;
+        app.transcript = crate::protocol::Transcript::default();
+        app.pinned = None;
+        let (text, _) = rendered(&app, 90, 24);
+        assert!(text.contains("Waiting for speech…"));
+    }
+
+    #[test]
     fn snapshots_failure_confirmation_and_narrow_terminal() {
         let mut app = App::new(false);
         app.state = State::Failed;
@@ -345,5 +409,32 @@ mod tests {
         let (text, _) = rendered(&app, 59, 14);
         assert!(text.contains("Terminal too small"));
         assert!(text.contains("60×15"));
+    }
+
+    #[test]
+    fn snapshots_idle_after_source_invalidation_shows_selector() {
+        // After source_invalidated, the app is in Idle with a source list
+        // and an error. The UI must show the source selector controls and
+        // the source list, not the paused controls.
+        let mut app = App::new(false);
+        app.state = State::Idle;
+        app.error = Some("The selected source disappeared or changed. Select it again.".to_owned());
+        app.sources = vec![crate::pipewire::Source {
+            node_name: "other.source".to_owned(),
+            description: "Other".to_owned(),
+            serial: "99".to_owned(),
+            is_virtual: false,
+        }];
+        app.selected = Some(0);
+        let (text, _) = rendered(&app, 90, 24);
+        // Idle controls are visible (source selector), not paused controls.
+        assert!(text.contains("↑/↓ or j/k select"));
+        assert!(text.contains("Enter/s start"));
+        // The source list is rendered.
+        assert!(text.contains("other.source"));
+        // The error is visible.
+        assert!(text.contains("disappeared"));
+        // Paused controls must NOT be present.
+        assert!(!text.contains("p resume"));
     }
 }

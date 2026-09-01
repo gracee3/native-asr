@@ -1,7 +1,9 @@
 mod app;
+mod clipboard;
 mod pipewire;
 mod protocol;
 mod session;
+mod spawn;
 mod ui;
 
 use app::App;

@@ -1,4 +1,5 @@
 use crate::protocol::MAX_LINE_BYTES;
+use crate::spawn::spawn_with_etxtbsy_retry;
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use std::env;
@@ -16,12 +17,6 @@ use std::time::{Duration, Instant};
 /// and, once canonical stdout saturates, signal a single overflow error
 /// instead of growing without limit or blocking teardown.
 const MAX_QUEUED_MESSAGES: usize = 1024;
-
-/// `execve` fails with `ETXTBSY` (raw OS error 26) when the target executable
-/// is open for writing. The spawn path retries only that error, a small fixed
-/// number of times, before failing; every other spawn error fails immediately.
-const SPAWN_ETXTBSY_ATTEMPTS: usize = 3;
-const SPAWN_ETXTBSY_DELAY: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -67,6 +62,17 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         let _ = self.control.send(Control::Cancel);
+    }
+}
+
+#[cfg(test)]
+impl Handle {
+    /// Construct a detached handle whose control channel has no manager.
+    /// Used by app tests that need a live `graceful_stop` target without
+    /// spawning a real process; dropping it sends a harmless `Cancel`.
+    pub fn detached() -> Self {
+        let (control, _rx) = mpsc::channel();
+        Self { control }
     }
 }
 
@@ -153,39 +159,6 @@ fn spawn_with_binary_capacity(
             control: control_tx,
         },
         message_rx,
-    ))
-}
-
-/// Spawn `command`, retrying only an `ETXTBSY` (raw OS error 26) from
-/// `execve` — which occurs when the executable is open for writing — with a
-/// small fixed number of attempts and a short delay. Every other spawn error
-/// fails immediately.
-fn spawn_with_etxtbsy_retry(
-    command: &mut Command,
-    binary: &OsStr,
-) -> Result<std::process::Child, String> {
-    let mut last_error = None;
-    for attempt in 0..SPAWN_ETXTBSY_ATTEMPTS {
-        match command.spawn() {
-            Ok(child) => return Ok(child),
-            Err(error) if error.raw_os_error() == Some(26) => {
-                last_error = Some(error);
-                if attempt + 1 < SPAWN_ETXTBSY_ATTEMPTS {
-                    thread::sleep(SPAWN_ETXTBSY_DELAY);
-                }
-            }
-            Err(error) => {
-                return Err(format!(
-                    "could not start {}: {error}",
-                    binary.to_string_lossy()
-                ));
-            }
-        }
-    }
-    Err(format!(
-        "could not start {}: {error}",
-        binary.to_string_lossy(),
-        error = last_error.expect("ETXTBSY retry loop always records the last error")
     ))
 }
 
@@ -393,6 +366,57 @@ printf '%s\n' '{"sequence":0}'
                 .any(|pair| pair == ["--source", "exact source.name"])
         );
         assert!(!lines.contains(&"--default"));
+    }
+
+    #[test]
+    fn pause_gracefully_closes_stdin_and_applies_final_event_before_exit() {
+        // Regression for the pause path: a graceful stop must close stdin
+        // (not send SIGTERM/Cancel), let the wrapper flush a final canonical
+        // event, and only then exit cleanly. The app applies that final event
+        // before the terminal Exited, so no final correction is discarded.
+        let body = r#"
+printf '%s\n' 'cascade: ready' >&2
+cat >/dev/null
+printf '%s\n' '{"sequence":0,"monotonic_ms":0,"session_id":"s","track_id":"interactive","segment_id":0,"revision":0,"state":"model_final","audio_start_ms":0,"audio_end_ms":100,"model":"nemo:nemotron-streaming-en","latency_ms":4,"text":"final flush","degraded":false,"degradation_reason":null}'
+"#;
+        let (_directory, binary) = fake_script(body);
+        let config = Config {
+            source: "source".to_owned(),
+            audit: None,
+        };
+        let (handle, messages) = spawn_with_binary(&config, binary).unwrap();
+        // Readiness diagnostic arrives first.
+        assert!(matches!(
+            messages.recv_timeout(Duration::from_secs(2)),
+            Ok(Message::Diagnostic(line)) if line == "cascade: ready"
+        ));
+        // Pause is a graceful stop: close stdin, never cancel.
+        handle.graceful_stop();
+        // The wrapper flushes a final canonical event, then exits cleanly.
+        let mut saw_final = false;
+        let mut exited = false;
+        for _ in 0..10 {
+            match messages.recv_timeout(Duration::from_secs(2)) {
+                Ok(Message::JsonLine(line)) => {
+                    let text = String::from_utf8_lossy(&line);
+                    if text.contains("final flush") {
+                        saw_final = true;
+                    }
+                }
+                Ok(Message::Exited { code, .. }) => {
+                    assert_eq!(code, Some(0));
+                    exited = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => panic!("missing process exit: {error}"),
+            }
+        }
+        assert!(
+            saw_final,
+            "final canonical event must be delivered before exit"
+        );
+        assert!(exited, "graceful stop must reach a clean exit");
     }
 
     #[test]

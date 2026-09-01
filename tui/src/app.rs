@@ -1,3 +1,4 @@
+use crate::clipboard::{Clipboard, HostClipboard};
 use crate::pipewire::{self, Source};
 use crate::protocol::{Transcript, Validator};
 use crate::session::{self, Config, Handle, Message};
@@ -11,6 +12,10 @@ pub enum State {
     Loading,
     Listening,
     Stopping,
+    /// Graceful stop requested for a pause: the session is still draining
+    /// its final canonical events and has not yet reached a clean exit.
+    Pausing,
+    Paused,
     Completed,
     Failed,
     Cancelling,
@@ -23,6 +28,8 @@ impl State {
             Self::Loading => "Loading",
             Self::Listening => "Listening",
             Self::Stopping => "Stopping",
+            Self::Pausing => "Pausing",
+            Self::Paused => "Paused",
             Self::Completed => "Completed",
             Self::Failed => "Failed",
             Self::Cancelling => "Cancelling",
@@ -32,7 +39,7 @@ impl State {
     pub fn is_active(self) -> bool {
         matches!(
             self,
-            Self::Loading | Self::Listening | Self::Stopping | Self::Cancelling
+            Self::Loading | Self::Listening | Self::Stopping | Self::Pausing | Self::Cancelling
         )
     }
 }
@@ -49,17 +56,48 @@ pub struct App {
     pub error: Option<String>,
     pub diagnostics: VecDeque<String>,
     pub no_color: bool,
+    /// Candidate segment pinned for review. The pin survives transcript
+    /// clears and session boundaries; it is a UI projection, never a
+    /// runtime or journal fact.
+    pub pinned: Option<PinnedSegment>,
+    /// Last explicit copy outcome, shown until the next copy attempt.
+    pub copy_status: Option<CopyStatus>,
     validator: Validator,
     session: Option<Handle>,
     messages: Option<Receiver<Message>>,
     exit_when_done: bool,
     ctrl_c_exit: bool,
     cancel_to_idle: bool,
+    /// A graceful stop was requested as a pause. When the session reaches a
+    /// clean exit with this set, the app transitions to `Paused` (retaining
+    /// the transcript) instead of `Completed`. Cleared on any new start.
+    pause_requested: bool,
     protocol_failure: Option<String>,
+    clipboard: Box<dyn Clipboard>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PinnedSegment {
+    pub segment_id: u64,
+    pub text: String,
+    pub degraded: bool,
+    pub degradation_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CopyStatus {
+    Copied { characters: usize },
+    Failed { error: String },
 }
 
 impl App {
     pub fn new(no_color: bool) -> Self {
+        Self::with_clipboard(no_color, Box::new(HostClipboard::new()))
+    }
+
+    /// Construct with an injected clipboard so tests never touch a desktop
+    /// session.
+    pub fn with_clipboard(no_color: bool, clipboard: Box<dyn Clipboard>) -> Self {
         Self {
             state: State::Idle,
             sources: Vec::new(),
@@ -71,13 +109,17 @@ impl App {
             error: None,
             diagnostics: VecDeque::new(),
             no_color,
+            pinned: None,
+            copy_status: None,
             validator: Validator::default(),
             session: None,
             messages: None,
             exit_when_done: false,
             ctrl_c_exit: false,
             cancel_to_idle: false,
+            pause_requested: false,
             protocol_failure: None,
+            clipboard,
         }
     }
 
@@ -116,10 +158,7 @@ impl App {
             }
         };
         let Some(index) = pipewire::revalidate(&refreshed, &selected) else {
-            self.sources = refreshed;
-            self.selected = None;
-            self.error =
-                Some("The selected source disappeared or changed. Select it again.".to_owned());
+            self.source_invalidated(refreshed);
             return;
         };
         self.sources = refreshed;
@@ -140,10 +179,25 @@ impl App {
                 self.exit_when_done = false;
                 self.ctrl_c_exit = false;
                 self.cancel_to_idle = false;
+                self.pause_requested = false;
                 self.protocol_failure = None;
             }
             Err(error) => self.fail(error),
         }
+    }
+
+    /// The selected source disappeared or changed during revalidation.
+    /// Transition to Idle so the source selector is visible and the user can
+    /// pick a replacement. The pin is retained (it is a human review choice,
+    /// not a runtime fact). Reset pause_requested so a stale flag cannot
+    /// convert an unrelated future exit into a Paused state.
+    fn source_invalidated(&mut self, refreshed: Vec<pipewire::Source>) {
+        self.sources = refreshed;
+        self.selected = None;
+        self.error =
+            Some("The selected source disappeared or changed. Select it again.".to_owned());
+        self.state = State::Idle;
+        self.pause_requested = false;
     }
 
     pub fn drain_messages(&mut self) -> Option<i32> {
@@ -191,7 +245,15 @@ impl App {
                 if let Some(error) = self.protocol_failure.take() {
                     self.fail(error);
                 } else if code == Some(0) {
-                    self.state = State::Completed;
+                    // A clean exit after a requested pause becomes a Paused
+                    // session: the transcript is retained for review and the
+                    // old handle/receiver are cleared. A clean exit without a
+                    // pause request is a Completed session.
+                    if self.pause_requested {
+                        self.state = State::Paused;
+                    } else {
+                        self.state = State::Completed;
+                    }
                 } else {
                     let status = code.map_or_else(
                         || format!("signal {}", signal.unwrap_or_default()),
@@ -265,6 +327,13 @@ impl App {
             KeyCode::Enter if self.state == State::Idle => self.start(),
             KeyCode::Char('s') if self.state == State::Idle => self.start(),
             KeyCode::Char('s') if self.state == State::Listening => self.graceful_stop(false),
+            KeyCode::Char('p') if self.state == State::Listening => self.pause(),
+            KeyCode::Char('p') if self.state == State::Paused => self.resume(),
+            // While Pausing, `p` is a no-op: the session is still draining
+            // to a clean exit and cannot be resumed or re-paused yet.
+            KeyCode::Char('c') if self.state == State::Paused => self.clear_transcript(),
+            KeyCode::Char('n') if self.state == State::Paused => self.pin_candidate(),
+            KeyCode::Char('m') if self.state == State::Paused => self.copy_selected(),
             KeyCode::Char('x') if self.state.is_active() && self.state != State::Cancelling => {
                 self.confirm_cancel = true;
             }
@@ -307,6 +376,96 @@ impl App {
         }
     }
 
+    /// Pause: gracefully flush and stop the current native session. The
+    /// session handle and receiver are retained so the wrapper can flush its
+    /// final canonical events (endpoints, pending corrections) and reach a
+    /// clean exit; only then does the app transition to `Paused`, retaining
+    /// the transcript for review. This is a graceful stop, never a hard
+    /// cancellation: no `Cancel` is sent and no final event is discarded.
+    fn pause(&mut self) {
+        if self.state != State::Listening {
+            return;
+        }
+        self.pause_requested = true;
+        self.state = State::Pausing;
+        if let Some(handle) = &self.session {
+            handle.graceful_stop();
+        }
+    }
+
+    /// Resume: only valid from the terminal `Paused` state (after the old
+    /// session reached a clean exit). Revalidates the selected PipeWire
+    /// identity and starts a new session generation; the transcript
+    /// projection is reset so the new session's canonical stream is the only
+    /// source of truth. The pin is deliberately retained because it is a
+    /// human review choice, not a runtime fact.
+    fn resume(&mut self) {
+        if self.state != State::Paused {
+            return;
+        }
+        self.start();
+    }
+
+    /// Deliberate clear: empties the live transcript projection only. It
+    /// never touches the native runtime, the canonical journal, or the pin,
+    /// and it is only offered while paused so it cannot race a live session.
+    fn clear_transcript(&mut self) {
+        if self.state != State::Paused {
+            return;
+        }
+        self.transcript = Transcript::default();
+    }
+
+    /// Pin the candidate segment: the newest committed segment, falling back
+    /// to the newest correction-pending segment. The pin is a UI projection
+    /// and survives clears and session boundaries.
+    fn pin_candidate(&mut self) {
+        if self.state != State::Paused {
+            return;
+        }
+        let candidate = self
+            .transcript
+            .committed
+            .last()
+            .or_else(|| self.transcript.pending.values().next_back());
+        let Some(candidate) = candidate else {
+            return;
+        };
+        self.pinned = Some(PinnedSegment {
+            segment_id: candidate.segment_id,
+            text: candidate.text.clone(),
+            degraded: candidate.degraded,
+            degradation_reason: candidate.degradation_reason.clone(),
+        });
+    }
+
+    /// Explicit copy of the selected text: the pinned segment when one
+    /// exists, otherwise the newest committed segment. The outcome is always
+    /// visible; a clipboard failure is reported, never swallowed.
+    fn copy_selected(&mut self) {
+        if self.state != State::Paused {
+            return;
+        }
+        let text = match self.pinned.as_ref() {
+            Some(pinned) => pinned.text.clone(),
+            None => match self.transcript.committed.last() {
+                Some(segment) => segment.text.clone(),
+                None => {
+                    self.copy_status = Some(CopyStatus::Failed {
+                        error: "no text selected to copy".to_owned(),
+                    });
+                    return;
+                }
+            },
+        };
+        self.copy_status = match self.clipboard.copy(&text) {
+            Ok(()) => Some(CopyStatus::Copied {
+                characters: text.chars().count(),
+            }),
+            Err(error) => Some(CopyStatus::Failed { error }),
+        };
+    }
+
     fn select_previous(&mut self) {
         if self.sources.is_empty() {
             return;
@@ -340,7 +499,9 @@ impl App {
         self.exit_when_done = false;
         self.ctrl_c_exit = false;
         self.cancel_to_idle = false;
+        self.pause_requested = false;
         self.protocol_failure = None;
+        self.copy_status = None;
     }
 }
 
@@ -433,6 +594,328 @@ mod tests {
         assert_eq!(
             app.diagnostics.back().map(String::as_str),
             Some("loading models")
+        );
+    }
+
+    #[derive(Debug)]
+    struct FakeClipboard {
+        copied: Vec<String>,
+        fail: bool,
+    }
+
+    impl Clipboard for FakeClipboard {
+        fn copy(&mut self, text: &str) -> Result<(), String> {
+            if self.fail {
+                return Err("clipboard unavailable".to_owned());
+            }
+            self.copied.push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    fn app_with_fake_clipboard(fail: bool) -> App {
+        App::with_clipboard(
+            false,
+            Box::new(FakeClipboard {
+                copied: Vec::new(),
+                fail,
+            }),
+        )
+    }
+
+    fn model_final_event(sequence: u64, segment: u64, text: &str) -> Vec<u8> {
+        format!(
+            r#"{{"sequence":{sequence},"monotonic_ms":{sequence},"session_id":"s","track_id":"interactive","segment_id":{segment},"revision":0,"state":"model_final","audio_start_ms":0,"audio_end_ms":100,"model":"nemo:nemotron-streaming-en","latency_ms":4,"text":"{text}","degraded":false,"degradation_reason":null}}"#
+        )
+        .into_bytes()
+    }
+
+    /// Install a real (detached) session handle so pause's `graceful_stop`
+    /// has a live control channel to signal. The handle is dropped at the
+    /// end of the test, which sends a harmless `Cancel` to a channel with no
+    /// manager.
+    fn install_handle(app: &mut App) {
+        app.session = Some(Handle::detached());
+    }
+
+    #[test]
+    fn pause_requires_listening_and_requests_a_graceful_stop() {
+        let mut app = app_with_fake_clipboard(false);
+        // Pause is a no-op while idle.
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(app.state, State::Idle);
+
+        app.state = State::Listening;
+        install_handle(&mut app);
+        app.handle_message(Message::JsonLine(model_final_event(0, 0, "hello world")));
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        // Pause requests a graceful stop; the session is retained while it
+        // drains to a clean exit (it becomes Paused only after Exited).
+        assert_eq!(app.state, State::Pausing);
+        assert!(app.session.is_some());
+        assert_eq!(app.transcript.pending.len(), 1);
+    }
+
+    #[test]
+    fn pause_isolates_late_events_from_the_old_session() {
+        // The real isolation invariant: pause is a graceful stop that drains
+        // to a clean exit, then transitions to Paused and clears the old
+        // handle/receiver. After that, a late send on the old session's
+        // sender cannot enter the app's state, while a send on the new
+        // session's sender can.
+        let (old_tx, old_rx) = std::sync::mpsc::channel();
+        let (new_tx, new_rx) = std::sync::mpsc::channel();
+
+        let mut app = app_with_fake_clipboard(false);
+        app.state = State::Listening;
+        install_handle(&mut app);
+        app.messages = Some(old_rx);
+        app.handle_message(Message::JsonLine(model_final_event(
+            0,
+            0,
+            "old session text",
+        )));
+        assert_eq!(app.transcript.pending.len(), 1);
+
+        // Pause requests a graceful stop; the session is still draining.
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(app.state, State::Pausing);
+        assert!(app.session.is_some());
+        assert!(app.messages.is_some());
+
+        // The wrapper flushes a final canonical event (contiguous sequence
+        // and segment), then exits cleanly.
+        old_tx
+            .send(Message::JsonLine(model_final_event(1, 1, "final flush")))
+            .unwrap();
+        old_tx
+            .send(Message::Exited {
+                code: Some(0),
+                signal: None,
+            })
+            .unwrap();
+        assert!(app.drain_messages().is_none());
+        // The clean exit after a requested pause becomes Paused, retaining
+        // the transcript and clearing the old handle/receiver.
+        assert_eq!(app.state, State::Paused);
+        assert!(app.session.is_none());
+        assert!(app.messages.is_none());
+        assert_eq!(app.transcript.pending.len(), 2);
+
+        // A late send on the old session's sender cannot be delivered: the
+        // old receiver is gone, so the send fails rather than mutating the
+        // paused projection.
+        assert!(
+            old_tx
+                .send(Message::JsonLine(model_final_event(2, 2, "late old event")))
+                .is_err()
+        );
+        assert_eq!(app.transcript.pending.len(), 2);
+        assert_eq!(app.state, State::Paused);
+
+        // A new session's receiver is installed (resume does this through
+        // `start`); its events are admitted normally. The validator is reset
+        // so the new session's canonical stream is the only source of truth.
+        app.state = State::Loading;
+        app.transcript = Transcript::default();
+        app.validator = Validator::default();
+        app.messages = Some(new_rx);
+        new_tx
+            .send(Message::JsonLine(model_final_event(
+                0,
+                0,
+                "new session text",
+            )))
+            .unwrap();
+        assert!(app.drain_messages().is_none());
+        assert_eq!(app.transcript.pending.len(), 1);
+        assert_eq!(
+            app.transcript.pending.get(&0).map(|s| s.text.as_str()),
+            Some("new session text")
+        );
+    }
+
+    #[test]
+    fn clear_is_deliberate_and_only_while_paused() {
+        let mut app = app_with_fake_clipboard(false);
+        // Clear is a no-op while listening.
+        app.state = State::Listening;
+        app.handle_message(Message::JsonLine(model_final_event(0, 0, "keep me")));
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert_eq!(app.transcript.pending.len(), 1);
+
+        // Pause requests a graceful stop; the session drains to a clean
+        // exit before becoming Paused.
+        app.handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE));
+        assert_eq!(app.state, State::Pausing);
+        app.handle_message(Message::Exited {
+            code: Some(0),
+            signal: None,
+        });
+        assert_eq!(app.state, State::Paused);
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(app.transcript.pending.is_empty());
+        assert!(app.transcript.committed.is_empty());
+        assert!(app.transcript.provisional.is_none());
+    }
+
+    #[test]
+    fn pin_selects_newest_committed_then_pending_and_survives_clear() {
+        let mut app = app_with_fake_clipboard(false);
+        app.state = State::Paused;
+        // No candidate yet: pin is a no-op.
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(app.pinned.is_none());
+
+        // A pending segment is pinned when nothing is committed.
+        app.handle_message(Message::JsonLine(model_final_event(0, 0, "pending text")));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(
+            app.pinned.as_ref().map(|p| p.text.as_str()),
+            Some("pending text")
+        );
+
+        // A committed segment takes precedence over pending.
+        app.transcript.committed.push(crate::protocol::TextSegment {
+            segment_id: 1,
+            text: "committed text".to_owned(),
+            degraded: false,
+            degradation_reason: None,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(
+            app.pinned.as_ref().map(|p| p.text.as_str()),
+            Some("committed text")
+        );
+
+        // The pin survives a deliberate clear.
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE));
+        assert!(app.transcript.pending.is_empty());
+        assert!(app.transcript.committed.is_empty());
+        assert_eq!(
+            app.pinned.as_ref().map(|p| p.text.as_str()),
+            Some("committed text")
+        );
+    }
+
+    #[test]
+    fn copy_prefers_pin_and_reports_success_and_failure_visibly() {
+        let mut app = app_with_fake_clipboard(false);
+        // Copy is a no-op while not paused.
+        app.state = State::Listening;
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(app.copy_status.is_none());
+        app.state = State::Paused;
+
+        // No text selected: a visible failure, not a silent success.
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(matches!(app.copy_status, Some(CopyStatus::Failed { .. })));
+
+        // With a committed segment and no pin, the newest committed copies.
+        app.transcript.committed.push(crate::protocol::TextSegment {
+            segment_id: 0,
+            text: "committed text".to_owned(),
+            degraded: false,
+            degradation_reason: None,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.copy_status,
+            Some(CopyStatus::Copied { characters: 14 })
+        ));
+
+        // A pin takes precedence over the committed fallback.
+        app.pinned = Some(PinnedSegment {
+            segment_id: 9,
+            text: "pinned text".to_owned(),
+            degraded: false,
+            degradation_reason: None,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(matches!(
+            app.copy_status,
+            Some(CopyStatus::Copied { characters: 11 })
+        ));
+
+        // A clipboard failure is reported, never swallowed.
+        let mut failing = app_with_fake_clipboard(true);
+        failing.state = State::Paused;
+        failing
+            .transcript
+            .committed
+            .push(crate::protocol::TextSegment {
+                segment_id: 0,
+                text: "committed text".to_owned(),
+                degraded: false,
+                degradation_reason: None,
+            });
+        failing.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE));
+        assert!(matches!(
+            failing.copy_status,
+            Some(CopyStatus::Failed { error }) if error == "clipboard unavailable"
+        ));
+    }
+
+    #[test]
+    fn source_invalidated_returns_to_idle_retaining_pin_and_clearing_pause() {
+        let mut app = app_with_fake_clipboard(false);
+        app.state = State::Paused;
+        app.pause_requested = true;
+        app.sources = vec![pipewire::Source {
+            node_name: "old.source".to_owned(),
+            description: "Old".to_owned(),
+            serial: "1".to_owned(),
+            is_virtual: false,
+        }];
+        app.selected = Some(0);
+        app.pinned = Some(PinnedSegment {
+            segment_id: 5,
+            text: "pinned text".to_owned(),
+            degraded: false,
+            degradation_reason: None,
+        });
+
+        // Simulate the revalidate-failure path: the refreshed list does not
+        // contain the selected source.
+        let refreshed = vec![pipewire::Source {
+            node_name: "other.source".to_owned(),
+            description: "Other".to_owned(),
+            serial: "99".to_owned(),
+            is_virtual: false,
+        }];
+        app.source_invalidated(refreshed);
+
+        // The app must be in Idle (source selector visible), retain the pin,
+        // set an explicit error, and clear pause_requested.
+        assert_eq!(app.state, State::Idle);
+        assert!(app.pinned.is_some(), "pin must survive invalidation");
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|e| e.contains("disappeared")),
+            "expected source-disappearance error, got: {:?}",
+            app.error
+        );
+        assert!(
+            !app.pause_requested,
+            "stale pause_requested must be cleared"
+        );
+        assert!(app.selected.is_none());
+        assert_eq!(app.sources.len(), 1);
+        assert_eq!(app.sources[0].node_name, "other.source");
+    }
+
+    #[test]
+    fn reset_to_idle_clears_stale_pause_requested() {
+        let mut app = app_with_fake_clipboard(false);
+        app.state = State::Completed;
+        app.pause_requested = true;
+        // Esc from Completed calls reset_to_idle.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.state, State::Idle);
+        assert!(
+            !app.pause_requested,
+            "reset_to_idle must clear stale pause_requested"
         );
     }
 }
