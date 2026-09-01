@@ -7,9 +7,21 @@ use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::PathBuf;
 use std::process::{ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// Finite bound on the number of messages buffered between the session reader
+/// threads and the UI. The readers apply backpressure with a bounded channel
+/// and, once canonical stdout saturates, signal a single overflow error
+/// instead of growing without limit or blocking teardown.
+const MAX_QUEUED_MESSAGES: usize = 1024;
+
+/// `execve` fails with `ETXTBSY` (raw OS error 26) when the target executable
+/// is open for writing. The spawn path retries only that error, a small fixed
+/// number of times, before failing; every other spawn error fails immediately.
+const SPAWN_ETXTBSY_ATTEMPTS: usize = 3;
+const SPAWN_ETXTBSY_DELAY: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -32,6 +44,9 @@ pub enum Message {
 enum Control {
     Graceful,
     Cancel,
+    /// Canonical stdout saturated the bounded UI queue; cancel the process and
+    /// surface a single overflow error.
+    Overflow,
 }
 
 #[derive(Debug)]
@@ -73,6 +88,14 @@ fn spawn_with_binary(
     config: &Config,
     binary: impl AsRef<OsStr>,
 ) -> Result<(Handle, Receiver<Message>), String> {
+    spawn_with_binary_capacity(config, binary, MAX_QUEUED_MESSAGES)
+}
+
+fn spawn_with_binary_capacity(
+    config: &Config,
+    binary: impl AsRef<OsStr>,
+    capacity: usize,
+) -> Result<(Handle, Receiver<Message>), String> {
     let mut command = Command::new(binary.as_ref());
     command
         .arg("live")
@@ -87,12 +110,7 @@ fn spawn_with_binary(
     if let Some(audit) = &config.audit {
         command.arg("--audit").arg(audit);
     }
-    let mut child = command.spawn().map_err(|error| {
-        format!(
-            "could not start {}: {error}",
-            binary.as_ref().to_string_lossy()
-        )
-    })?;
+    let mut child = spawn_with_etxtbsy_retry(&mut command, binary.as_ref())?;
     let pid = Pid::from_raw(i32::try_from(child.id()).map_err(|_| "child PID exceeds i32")?);
     let stdin = child
         .stdin
@@ -106,12 +124,19 @@ fn spawn_with_binary(
         .stderr
         .take()
         .ok_or_else(|| "cascade stderr was not piped".to_owned())?;
-    let (message_tx, message_rx) = mpsc::channel();
+    // The UI-facing channel is the single finite queue. Both readers use
+    // try_send so a lagging UI applies backpressure instead of growing the
+    // queue without limit. On canonical overflow the stdout reader signals the
+    // manager, which cancels the process and then delivers one overflow error
+    // and the terminal Exited with a blocking send (safe because the UI is
+    // already lagging and the queue drains as the UI resumes).
+    let (message_tx, message_rx) = mpsc::sync_channel::<Message>(capacity);
+    let (control_tx, control_rx) = mpsc::channel();
+    let stdout_control = control_tx.clone();
     let stdout_tx = message_tx.clone();
-    let stdout_thread = thread::spawn(move || read_stdout(stdout, &stdout_tx));
+    let stdout_thread = thread::spawn(move || read_stdout(stdout, &stdout_tx, &stdout_control));
     let stderr_tx = message_tx.clone();
     let stderr_thread = thread::spawn(move || read_stderr(stderr, &stderr_tx));
-    let (control_tx, control_rx) = mpsc::channel();
     thread::spawn(move || {
         manage_process(
             child,
@@ -131,18 +156,57 @@ fn spawn_with_binary(
     ))
 }
 
-fn read_stdout(stdout: impl Read, messages: &Sender<Message>) {
+/// Spawn `command`, retrying only an `ETXTBSY` (raw OS error 26) from
+/// `execve` — which occurs when the executable is open for writing — with a
+/// small fixed number of attempts and a short delay. Every other spawn error
+/// fails immediately.
+fn spawn_with_etxtbsy_retry(
+    command: &mut Command,
+    binary: &OsStr,
+) -> Result<std::process::Child, String> {
+    let mut last_error = None;
+    for attempt in 0..SPAWN_ETXTBSY_ATTEMPTS {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(error) if error.raw_os_error() == Some(26) => {
+                last_error = Some(error);
+                if attempt + 1 < SPAWN_ETXTBSY_ATTEMPTS {
+                    thread::sleep(SPAWN_ETXTBSY_DELAY);
+                }
+            }
+            Err(error) => {
+                return Err(format!(
+                    "could not start {}: {error}",
+                    binary.to_string_lossy()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "could not start {}: {error}",
+        binary.to_string_lossy(),
+        error = last_error.expect("ETXTBSY retry loop always records the last error")
+    ))
+}
+
+fn read_stdout(stdout: impl Read, messages: &SyncSender<Message>, control: &Sender<Control>) {
     let mut reader = BufReader::new(stdout);
     loop {
         match read_bounded_line(&mut reader) {
-            Ok(Some(line)) => {
-                if messages.send(Message::JsonLine(line)).is_err() {
+            Ok(Some(line)) => match messages.try_send(Message::JsonLine(line)) {
+                Ok(()) => {}
+                // The bounded UI queue is saturated: the UI is lagging. Stop
+                // forwarding canonical lines and let the manager cancel the
+                // process and surface a single overflow error.
+                Err(TrySendError::Full(_)) => {
+                    let _ = control.send(Control::Overflow);
                     return;
                 }
-            }
+                Err(TrySendError::Disconnected(_)) => return,
+            },
             Ok(None) => return,
             Err(error) => {
-                let _ = messages.send(Message::ProtocolError(error));
+                let _ = messages.try_send(Message::ProtocolError(error));
                 return;
             }
         }
@@ -178,16 +242,16 @@ fn read_bounded_line(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>, Strin
     }
 }
 
-fn read_stderr(stderr: impl Read, messages: &Sender<Message>) {
+fn read_stderr(stderr: impl Read, messages: &SyncSender<Message>) {
     for line in BufReader::new(stderr).lines() {
         match line {
             Ok(line) => {
-                if messages.send(Message::Diagnostic(line)).is_err() {
+                if messages.try_send(Message::Diagnostic(line)).is_err() {
                     return;
                 }
             }
             Err(error) => {
-                let _ = messages.send(Message::Diagnostic(format!(
+                let _ = messages.try_send(Message::Diagnostic(format!(
                     "could not read cascade diagnostics: {error}"
                 )));
                 return;
@@ -201,17 +265,26 @@ fn manage_process(
     mut stdin: Option<ChildStdin>,
     pid: Pid,
     controls: Receiver<Control>,
-    messages: Sender<Message>,
+    messages: SyncSender<Message>,
     stdout_thread: thread::JoinHandle<()>,
     stderr_thread: thread::JoinHandle<()>,
 ) {
     let mut cancellation_deadline = None;
+    let mut overflowed = false;
     loop {
         match controls.recv_timeout(Duration::from_millis(25)) {
             Ok(Control::Graceful) => {
                 stdin.take();
             }
             Ok(Control::Cancel) => {
+                let _ = kill(pid, Signal::SIGTERM);
+                cancellation_deadline
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+            }
+            Ok(Control::Overflow) => {
+                // Canonical stdout saturated the bounded UI queue. Cancel the
+                // process and surface a single overflow error.
+                overflowed = true;
                 let _ = kill(pid, Signal::SIGTERM);
                 cancellation_deadline
                     .get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
@@ -232,6 +305,16 @@ fn manage_process(
                 drop(stdin);
                 let _ = stdout_thread.join();
                 let _ = stderr_thread.join();
+                // Terminal notifications use a blocking send so they are never
+                // lost behind saturation. This is safe: the UI is already
+                // lagging (or the queue is empty), and a blocking send only
+                // waits for the UI to resume draining. A disconnected UI
+                // returns an error rather than deadlocking.
+                if overflowed {
+                    let _ = messages.send(Message::ProtocolError(
+                        "canonical event queue overflowed; session cancelled".to_owned(),
+                    ));
+                }
                 let _ = messages.send(Message::Exited {
                     code: status.code(),
                     signal: status.signal(),
@@ -409,5 +492,93 @@ wait "$child"
                 .unwrap_err()
                 .contains("unterminated")
         );
+    }
+
+    #[test]
+    fn saturating_stdout_signals_overflow_and_still_exits() {
+        // The UI-facing channel is the single finite queue. When the UI lags
+        // and canonical stdout saturates it, the reader must signal overflow,
+        // the manager must cancel the process, and the terminal overflow error
+        // plus Exited must still be delivered (blocking send) without deadlock.
+        // The producer emits a finite burst and exits, so no orphan remains.
+        let body = r#"
+i=0
+while [ "$i" -lt 5000 ]; do
+  i=$((i + 1))
+  printf '%s\n' "{\"sequence\":$i}"
+done
+"#;
+        let (_directory, binary) = fake_script(body);
+        let config = Config {
+            source: "source".to_owned(),
+            audit: None,
+        };
+        let (handle, messages) = spawn_with_binary_capacity(&config, binary, 1).unwrap();
+        // Let the producer fill the single-slot queue and saturate it before
+        // we drain anything.
+        thread::sleep(Duration::from_millis(200));
+        let mut saw_overflow = false;
+        let mut exited = false;
+        for _ in 0..200 {
+            match messages.recv_timeout(Duration::from_secs(2)) {
+                Ok(Message::ProtocolError(error)) if error.contains("overflowed") => {
+                    saw_overflow = true;
+                }
+                Ok(Message::Exited { .. }) => {
+                    exited = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            saw_overflow,
+            "saturated stdout must signal a single overflow error"
+        );
+        assert!(
+            exited,
+            "terminal Exited notification must not be lost behind saturation"
+        );
+        drop(handle);
+    }
+
+    #[test]
+    fn spawn_retry_recovers_from_transient_etxtbsy() {
+        // On Linux, execve of a file that is open for writing fails with
+        // ETXTBSY (raw OS error 26). Holding the freshly written executable
+        // open for writing makes the first spawn deterministically hit that
+        // error; a helper thread drops the handle after a delay shorter than
+        // the total retry window, so a later attempt succeeds. This proves
+        // the retry path actually recovers from ETXTBSY rather than hoping
+        // for the old write-settle race.
+        let (_directory, binary) = fake_script("exit 0");
+        let holder = fs::OpenOptions::new().write(true).open(&binary).unwrap();
+        // Keep the file open for writing so the first exec returns ETXTBSY.
+        // The delay is shorter than the total retry window
+        // ((SPAWN_ETXTBSY_ATTEMPTS - 1) * SPAWN_ETXTBSY_DELAY), so a later
+        // attempt finds the file free and succeeds.
+        let releaser = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            drop(holder);
+        });
+        let mut child = spawn_with_etxtbsy_retry(&mut Command::new(&binary), binary.as_os_str())
+            .expect("transient ETXTBSY must be retried, not surfaced");
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+        releaser.join().unwrap();
+    }
+
+    #[test]
+    fn spawn_retry_fails_immediately_on_other_errors() {
+        // Any spawn error other than ETXTBSY must fail immediately with a
+        // clear message, without retrying.
+        let error = spawn_with_etxtbsy_retry(
+            &mut Command::new("/nonexistent/cascade-binary"),
+            OsStr::new("/nonexistent/cascade-binary"),
+        )
+        .expect_err("a missing binary must fail");
+        assert!(error.contains("could not start"));
+        assert!(error.contains("/nonexistent/cascade-binary"));
     }
 }

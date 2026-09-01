@@ -382,4 +382,57 @@ mod tests {
         app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         assert_eq!(app.audit, None);
     }
+
+    #[test]
+    fn capture_failure_with_nonzero_exit_fails_the_session() {
+        // A capture/format failure surfaces as a nonzero exit plus a
+        // diagnostic line. The app must surface it as a Failed session with
+        // the diagnostic detail, not as a clean completion.
+        let mut app = App::new(false);
+        app.state = State::Listening;
+        app.handle_message(Message::Diagnostic(
+            "cascade: capture failed with status 19".to_owned(),
+        ));
+        app.handle_message(Message::Exited {
+            code: Some(1),
+            signal: None,
+        });
+        assert_eq!(app.state, State::Failed);
+        let error = app.error.as_deref().expect("failure must carry an error");
+        assert!(error.contains("status 1"));
+        assert!(error.contains("capture failed with status 19"));
+    }
+
+    #[test]
+    fn clean_exit_after_ready_completes_without_failure() {
+        // A graceful stop that reaches end-of-input exits zero and must be a
+        // Completed session, not a failure.
+        let mut app = App::new(false);
+        app.state = State::Listening;
+        app.handle_message(Message::Diagnostic("cascade: ready".to_owned()));
+        app.handle_message(Message::Exited {
+            code: Some(0),
+            signal: None,
+        });
+        assert_eq!(app.state, State::Completed);
+        assert!(app.error.is_none());
+    }
+
+    #[test]
+    fn diagnostics_interleave_with_jsonl_without_breaking_order() {
+        // Diagnostics arrive on a separate thread from canonical JSONL. The
+        // app must apply a valid event and still accept later diagnostics in
+        // the same drain without corrupting transcript state.
+        let mut app = App::new(false);
+        app.state = State::Listening;
+        let event = br#"{"sequence":0,"monotonic_ms":0,"session_id":"s","track_id":"interactive","segment_id":0,"revision":0,"state":"model_final","audio_start_ms":0,"audio_end_ms":100,"model":"nemo:nemotron-streaming-en","latency_ms":4,"text":"hello","degraded":false,"degradation_reason":null}"#;
+        app.handle_message(Message::JsonLine(event.to_vec()));
+        assert_eq!(app.transcript.pending.len(), 1);
+        app.handle_message(Message::Diagnostic("loading models".to_owned()));
+        assert_eq!(app.transcript.pending.len(), 1);
+        assert_eq!(
+            app.diagnostics.back().map(String::as_str),
+            Some("loading models")
+        );
+    }
 }
