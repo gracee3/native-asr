@@ -260,7 +260,7 @@ Focused gates: `tests/cascade-smoke`, `tests/cascade-wrapper-smoke`,
 The untracked user guide `docs/Project-Tromso-Bootcamp-Guide.md` was read in
 full and preserved untouched; it governs WP4.
 
-## WP5 — closure (independently accepted by Codex; implementation commit pending)
+## WP5 — closure (independently accepted at `ed8557ac7dec43b8dfe7ffe46087ea5ac54582dc`)
 
 A comprehensive deterministic in-crate app/state-machine scenario using
 existing injected source/session/clipboard seams. The test
@@ -339,5 +339,12 @@ check --all-targets --locked`, `cargo test --all-targets --locked`
 -- -D warnings`, `git diff --check` all pass. `just check` passes end
 to end: `repository checks: ok`.
 
+Codex independently reran the focused scenario, 131+1 Rust gates,
+Clippy/fmt/check/diff, and root `just check` before acceptance.
+
 No credentials, production audio/transcripts, model weights, or private audit
 artifacts have been added. Nothing has been pushed or merged.
+
+## Repository summary
+
+WP0–WP5 are independently accepted. Publication (push, PR) remains.
