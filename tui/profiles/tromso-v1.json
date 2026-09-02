@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "source": {
+    "name": "Project Tromso Bootcamp Guide",
+    "revision": "2026-09-01",
+    "scope": "BWC transcription: roles, sound tags, backchannels, prohibited placeholders, spoken/written form rules"
+  },
+  "roles": [
+    "officer",
+    "radio",
+    "medic",
+    "firefighter",
+    "civilian",
+    "role_unknown"
+  ],
+  "sound_tags": [
+    { "name": "gunshot", "description": "Gunfire" },
+    { "name": "siren", "description": "Police, ambulance, or fire siren" },
+    { "name": "radio", "description": "Radio transmission too distorted to transcribe" },
+    { "name": "beeps", "description": "Electronic tones from radio, bodycam, or vehicle equipment" },
+    { "name": "wind", "description": "Wind noise" },
+    { "name": "traffic", "description": "Vehicle or traffic noise" },
+    { "name": "door", "description": "Door opening, closing, or slamming" },
+    { "name": "dog_barking", "description": "Dog barking" },
+    { "name": "scream", "description": "Screaming/yelling where words are not discernible" },
+    { "name": "taser_deployment", "description": "Taser deployment sound" }
+  ],
+  "other_tag": "other",
+  "backchannels": [
+    { "canonical": "mhm", "description": "Agreeing/listening, mouth closed", "aliases": ["mmm", "mmh"] },
+    { "canonical": "uh-huh", "description": "Agreeing/listening, mouth open", "aliases": ["uhhuh", "uh huh"] },
+    { "canonical": "hmm", "description": "Thinking/considering", "aliases": ["hmmm"] },
+    { "canonical": "uh", "description": "Short hesitation (open vowel)", "aliases": [] },
+    { "canonical": "um", "description": "Hesitation, closed lip (nasal)", "aliases": [] },
+    { "canonical": "mm-mm", "description": "Disagreeing, mouth closed", "aliases": ["mmmm"] },
+    { "canonical": "nuh-uh", "description": "Disagreeing, mouth open", "aliases": ["nuhuh", "nuh uh"] },
+    { "canonical": "oh", "description": "Surprise/realization", "aliases": [] },
+    { "canonical": "ooh", "description": "Excitement/impressed", "aliases": ["oooh"] }
+  ],
+  "prohibited_placeholders": [
+    { "text": "[unintelligible]", "instead": "Transcribe your best guess" },
+    { "text": "[inaudible]", "instead": "Transcribe your best guess" },
+    { "text": "[indistinct]", "instead": "Transcribe your best guess" },
+    { "text": "[incomprehensible]", "instead": "Transcribe your best guess" },
+    { "text": "[not clear]", "instead": "Transcribe your best guess" },
+    { "text": "[no transcription needed]", "instead": "Use a sound event tag or skip the region" },
+    { "text": "[no transcription required]", "instead": "Use a sound event tag or skip the region" },
+    { "text": "[other: indistinct chatter]", "instead": "Transcribe your best guess for any audible speech" },
+    { "text": "[other: inaudible voice]", "instead": "Transcribe your best guess for any audible speech" },
+    { "text": "[other: foreign]", "instead": "Transcribe your best guess; only use [foreign] for confirmed non-English, non-Spanish" }
+  ],
+  "speaker_prefix": "Speaker_",
+  "unknown_speaker": "person_unknown",
+  "spoken_punctuation": ["'", "-", "?"],
+  "spoken_numbers_spelled": true,
+  "written_codes_digit": true,
+  "written_small_numbers_spelled": true,
+  "cutoff_marker": "-",
+  "uncertainty_open": "((",
+  "uncertainty_close": "))",
+  "written_locale": "en-US",
+  "sound_boundary_ms": 200,
+  "spoken_punctuation_exceptions": []
+}

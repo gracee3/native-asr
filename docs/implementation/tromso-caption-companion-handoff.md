@@ -196,9 +196,51 @@ and were not run.
 
 ## Next action
 
-WP2 is accepted at `9cb779c` on `feature/tromso-caption-companion`. WP3
-(correction/durable journal) is implemented in the working tree, uncommitted,
-pending Codex acceptance.
+WP2 is accepted at `9cb779c` and WP3 (correction/durable journal) is accepted
+at `f06a6270372c9bb7965ff3f87f702c5acaf2a4c5` on
+`feature/tromso-caption-companion`.
+
+WP4 (profile and review) is implemented in the working tree, uncommitted,
+pending commit.
+`tui/src/profile.rs` parses and validates the shipped
+`tui/profiles/tromso-v1.json`, which carries the newly required
+`cutoff_marker`, `uncertainty_open`/`uncertainty_close`, `written_locale`,
+`sound_boundary_ms` (200), and `spoken_punctuation`/`spoken_punctuation_
+exceptions` data. Profile validation enforces nonempty source and new fields,
+the exact 200 ms sound boundary, the guide's exact six roles / ten sound tags
+/ nine canonical backchannels, nonempty descriptions, and alias
+uniqueness/collision; malformed-profile tests cover each rejection.
+`tui/src/review.rs` applies the profile rules (period/comma warnings,
+spelled-letter exception, profile-driven uncertainty delimiters with balanced
+syntax, prohibited placeholders, cutoff-marker assistance that does not assert
+genuineness, and en-US written-form capitalization / terminal punctuation /
+contextual small-number suggestions — all suggestions, never rewrites) with
+revision-ordered `upsert_committed` and human-draft preservation. `apply_
+revision` now takes a single `Evidence` value (no lint allows). The paused
+surface is a split transcript + review: pins and the transcript remain on the
+left, and the review pane labels raw evidence versus spoken/written drafts and
+shows session/segment/revision/model/timing/degraded, human ownership and
+acceptance, and rule messages. Controls retain `p`, `n`, `c`, `m` plus the
+review keys. Five Codex review repairs applied: (1) `scan_uncertainty`
+rewritten as an earliest-delimiter state machine rejecting unmatched close
+before/between/after opens and nested opens; (2) profile validation now
+enforces trimmed-nonempty for all source/delimiter/locale/speaker/other_tag
+fields and descriptions, plus case-insensitive alias-vs-canonical collision
+(including "MHM" vs "mhm"); (3) `is_period_in_spelled_sequence` requires a
+multi-letter sequence so "I." warns while "c. i. t." remains allowed;
+(4) `contains_standalone_small_digit` detects `$` currency before
+normalization so "$3" is exempt, and the suggestion message no longer claims
+a date exemption the code cannot recognize; (5) spoken punctuation is now
+fully data-driven in the profile (`["'", "-", "?"]`) with the
+`spoken_question_mark` bool removed, and `check_rules` consumes the profile
+set without hardcoded punctuation. Validation: `cargo fmt --all --check`,
+`cargo check --all-targets --locked`, `cargo test --all-targets --locked`
+(130 unit + 1 PTY), `cargo clippy --all-targets --all-features --locked --
+-D warnings`, and `git diff --check` all pass. WP4 closure re-verified
+2026-09-01: all five gates pass; 13 padded-field regression tests (whitespace-
+only source/delimiter/locale/speaker/other_tag fields, sound-tag and
+backchannel descriptions, role/alias padding) and the prohibited-placeholder
+detection test pass in isolation; no compiler or test defects found.
 
 WP3 behavior: `scripts/models provenance` emits the strict versioned
 contract (header plus one 7-field record per alias) only after every alias
