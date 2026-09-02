@@ -260,5 +260,84 @@ Focused gates: `tests/cascade-smoke`, `tests/cascade-wrapper-smoke`,
 The untracked user guide `docs/Project-Tromso-Bootcamp-Guide.md` was read in
 full and preserved untouched; it governs WP4.
 
+## WP5 — closure (independently accepted by Codex; implementation commit pending)
+
+A comprehensive deterministic in-crate app/state-machine scenario using
+existing injected source/session/clipboard seams. The test
+`wp5_full_scenario_revalidation_revision_correction_drafts_pin_clipboard_
+degraded` in `tui/src/app.rs` drives the real `Validator`, `Transcript`,
+`ReviewState`, and `Clipboard` through eight phases. The scenario does not
+drive the session spawn path; existing `session.rs` tests cover that seam.
+
+1. **Selected-source revalidation**: two synthetic sources constructed;
+   selected source revalidated (present → `Some(0)`); source removed,
+   revalidation fails (`None`); `source_invalidated` transitions to
+   `Idle` with visible error and cleared selection.
+2. **Provisional → newer replacement → correction-pending → committed
+   correction**: four canonical JSONL events (provisional Nemotron rev 0,
+   model_final Nemotron rev 1, model_final Parakeet rev 2, committed
+   Parakeet rev 2) driven through `handle_message`, exercising the real
+   validator's contiguous sequence/segment/revision invariants and the
+   transcript's provisional/pending/committed projection.
+3. **Committed evidence creates separate Tromso spoken/written drafts**:
+   the committed event is mirrored into `ReviewState` via
+   `upsert_committed`; `spoken_draft` and `written_draft` are distinct
+   fields initialized from the evidence text. The rule engine produces
+   an explainable terminal-punctuation suggestion for the written form.
+4. **Keyboard editor draft separation**: `e` opens the review editor;
+   typing `!` and pressing Enter appends to the spoken draft only
+   (`spoken_draft` = "hello world!", `written_draft` unchanged);
+   `spoken_edited` is set, `written_edited` is not; `human_revision`
+   increments to 1.
+5. **Pin**: the committed segment is pinned via `n`; the pin carries the
+   segment id and text.
+6. **Exact RecordingClipboard field payloads + parsed structured JSON**:
+   spoken field (`y`), written field (`W`), and structured complete-segment
+   serialization (`Y`) are each copied through the injected
+   `RecordingClipboard`; the payload log is asserted to contain exactly
+   three entries: the spoken text, the written text, and a JSON object
+   whose fields (`session_id`, `segment_id`, `spoken`, `written`, `model`,
+   `revision`, `degraded`, `human_revision`, `accepted`) are each
+   individually asserted.
+7. **Visible degraded state**: a second segment commits as degraded
+   (Nemotron fallback, reason "timeout"); transcript `degraded_count`
+   and `last_degradation_reason` are set; the review candidate's
+   evidence carries the degradation.
+8. **Visible reset**: `Esc` from `Completed` resets to `Idle`, clearing
+   error and copy status while retaining the pin (a human review
+   choice, not a runtime fact).
+
+**Journal durability boundary**: this in-crate test does not fake a
+journal inside the TUI. Journal durability evidence is composed with the
+existing `tests/cascade-smoke` (real cascade binary: private 700/600
+staging, atomic no-overwrite publication, SIGKILL crash path, graceful
+cancel cleanup). The TUI owns no persistence; the headless cascade is the
+authoritative journal.
+
+**Simulated-vs-hardware boundary**: all events are synthetic canonical
+JSONL. No PipeWire source is opened, no model is loaded, no audio is
+processed, no network access occurs. The PTY test covers the real binary
+seam (terminal restoration, alternate screen, Ctrl-C) and is not
+duplicated here. Live PipeWire/model gates remain separate and were not
+run.
+
+**Privacy/retention/deletion**: no private audio, transcripts, model
+weights, tokens, or source identities are committed. Synthetic text only.
+No new retention or deletion surface is introduced.
+
+**Limitations**: the scenario exercises the app state machine in
+isolation with synthetic sources; it does not cover the session spawn
+path (real process group, PipeWire enumeration, cascade wrapper). Those
+are covered by existing `session.rs` tests and `tests/cascade-smoke`.
+
+**Campaigns 2–4 deferred**: replay consensus; speaker continuity/overlap
+assistance; optional separately authorized SuperAnnotate integration.
+
+Validation (2026-09-01 closure): `cargo fmt --all --check`, `cargo
+check --all-targets --locked`, `cargo test --all-targets --locked`
+(131 unit + 1 PTY), `cargo clippy --all-targets --all-features --locked
+-- -D warnings`, `git diff --check` all pass. `just check` passes end
+to end: `repository checks: ok`.
+
 No credentials, production audio/transcripts, model weights, or private audit
 artifacts have been added. Nothing has been pushed or merged.

@@ -241,6 +241,7 @@ public-corpus snapshots, not in this README.
 - [Roadmap](docs/roadmap.md) — measured next steps without changing current guarantees
 - [Changelog](CHANGELOG.md) — release history, accepted results, and limitations
 - [Historical i7 benchmark campaign](docs/history/2026-08-09-i7-benchmark-campaign.md)
+- [Tromso caption companion demo](docs/tromso-caption-companion-demo.md) — deterministic in-crate scenario and journal durability boundary
 
 Private recordings, transcripts, downloaded weights, and ordinary local
 benchmark outputs are ignored by Git and the Docker build context. Only reviewed

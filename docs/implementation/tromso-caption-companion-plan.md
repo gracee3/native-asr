@@ -81,6 +81,13 @@ pin/copy, journal, and degraded/reset behavior. Update architecture, README,
 roadmap, changelog, and handoff. Run repository-native gates plus focused
 tests; separate unavailable live PipeWire/model gates.
 
+Status: implemented in `tui/src/app.rs` as
+`wp5_full_scenario_revalidation_revision_correction_drafts_pin_clipboard_
+degraded`. Journal durability is composed with `tests/cascade-smoke`
+(real cascade binary: private staging, atomic no-overwrite, crash path),
+not faked in the TUI. All events are synthetic canonical JSONL; no live
+hardware, model, audio, or network actions. Campaigns 2–4 deferred.
+
 ## Review gates and risks
 
 Each package gets a focused commit only after supervising Codex inspects its

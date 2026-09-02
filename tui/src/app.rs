@@ -834,6 +834,21 @@ mod tests {
         }
     }
 
+    /// A recording clipboard that exposes its payload log for assertions.
+    /// The `App` owns the `Box<dyn Clipboard>`, so the test constructs the
+    /// app with a shared `Arc<Mutex<...>>` to read back the exact payloads.
+    #[derive(Debug, Default)]
+    struct RecordingClipboard {
+        payloads: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Clipboard for RecordingClipboard {
+        fn copy(&mut self, text: &str) -> Result<(), String> {
+            self.payloads.lock().unwrap().push(text.to_owned());
+            Ok(())
+        }
+    }
+
     fn app_with_fake_clipboard(fail: bool) -> App {
         App::with_clipboard(
             false,
@@ -843,6 +858,22 @@ mod tests {
             }),
         )
         .expect("embedded profile is valid")
+    }
+
+    fn app_with_recording_clipboard() -> (App, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let payloads = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = App::with_clipboard(
+            false,
+            Box::new(RecordingClipboard {
+                payloads: payloads.clone(),
+            }),
+        )
+        .expect("embedded profile is valid");
+        (app, payloads)
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
     }
 
     fn model_final_event(sequence: u64, segment: u64, text: &str) -> Vec<u8> {
@@ -1186,5 +1217,254 @@ mod tests {
             format!("{before}y")
         );
         assert_eq!(app.review.candidates[&id].human_revision, rev_before + 1);
+    }
+
+    struct EventSpec {
+        sequence: u64,
+        segment: u64,
+        revision: u64,
+        state: &'static str,
+        model: &'static str,
+        text: &'static str,
+        degraded: bool,
+        reason: Option<&'static str>,
+    }
+
+    impl EventSpec {
+        fn build(&self) -> Vec<u8> {
+            let reason_json = match self.reason {
+                Some(r) => format!("\"{r}\""),
+                None => "null".to_owned(),
+            };
+            format!(
+                r#"{{"sequence":{},"monotonic_ms":{},"session_id":"s1","track_id":"interactive","segment_id":{},"revision":{},"state":"{}","audio_start_ms":0,"audio_end_ms":100,"model":"{}","latency_ms":4,"text":"{}","degraded":{},"degradation_reason":{}}}"#,
+                self.sequence, self.sequence, self.segment, self.revision,
+                self.state, self.model, self.text, self.degraded, reason_json
+            )
+            .into_bytes()
+        }
+    }
+
+    fn ev(
+        sequence: u64,
+        segment: u64,
+        revision: u64,
+        state: &'static str,
+        model: &'static str,
+        text: &'static str,
+    ) -> EventSpec {
+        EventSpec {
+            sequence,
+            segment,
+            revision,
+            state,
+            model,
+            text,
+            degraded: false,
+            reason: None,
+        }
+    }
+
+    fn ev_degraded(
+        sequence: u64,
+        segment: u64,
+        revision: u64,
+        state: &'static str,
+        model: &'static str,
+        text: &'static str,
+        reason: &'static str,
+    ) -> EventSpec {
+        EventSpec {
+            sequence,
+            segment,
+            revision,
+            state,
+            model,
+            text,
+            degraded: true,
+            reason: Some(reason),
+        }
+    }
+
+    #[test]
+    fn wp5_full_scenario_revalidation_revision_correction_drafts_pin_clipboard_degraded() {
+        let (mut app, payloads) = app_with_recording_clipboard();
+        // Phase 1: Selected-source revalidation (synthetic sources).
+        app.sources = vec![
+            pipewire::Source {
+                node_name: "mic.left".to_owned(),
+                description: "Left Mic".to_owned(),
+                serial: "10".to_owned(),
+                is_virtual: false,
+            },
+            pipewire::Source {
+                node_name: "mic.right".to_owned(),
+                description: "Right Mic".to_owned(),
+                serial: "11".to_owned(),
+                is_virtual: false,
+            },
+        ];
+        app.selected = Some(0);
+        let selected = app.sources[0].clone();
+        assert_eq!(pipewire::revalidate(&app.sources, &selected), Some(0));
+        let without = vec![app.sources[1].clone()];
+        assert_eq!(pipewire::revalidate(&without, &selected), None);
+        app.source_invalidated(without);
+        assert_eq!(app.state, State::Idle);
+        assert!(app.error.is_some());
+        assert!(app.selected.is_none());
+        app.selected = Some(0);
+        app.error = None;
+        // Phase 2: Provisional -> replacement -> correction-pending -> committed.
+        app.state = State::Listening;
+        app.handle_message(Message::JsonLine(
+            ev(0, 0, 0, "provisional", "nemo:nemotron-streaming-en", "hel").build(),
+        ));
+        assert!(app.transcript.provisional.is_some());
+        app.handle_message(Message::JsonLine(
+            ev(
+                1,
+                0,
+                1,
+                "model_final",
+                "nemo:nemotron-streaming-en",
+                "hello",
+            )
+            .build(),
+        ));
+        assert!(app.transcript.provisional.is_none());
+        assert_eq!(app.transcript.pending.len(), 1);
+        app.handle_message(Message::JsonLine(
+            ev(
+                2,
+                0,
+                2,
+                "model_final",
+                "nemo:parakeet-tdt-v3",
+                "hello world",
+            )
+            .build(),
+        ));
+        assert_eq!(app.transcript.pending.len(), 1);
+        assert_eq!(
+            app.transcript.pending.get(&0).map(|s| s.text.as_str()),
+            Some("hello world")
+        );
+        app.handle_message(Message::JsonLine(
+            ev(3, 0, 2, "committed", "nemo:parakeet-tdt-v3", "hello world").build(),
+        ));
+        assert!(app.transcript.pending.is_empty());
+        assert_eq!(app.transcript.committed.len(), 1);
+        assert_eq!(app.transcript.committed[0].text, "hello world");
+        // Phase 3: Committed evidence creates separate Tromso spoken/written
+        // drafts and an explainable rule suggestion.
+        let id = crate::review::CandidateId::new("s1", 0);
+        let candidate = &app.review.candidates[&id];
+        assert_eq!(candidate.spoken_draft, "hello world");
+        assert_eq!(candidate.written_draft, "hello world");
+        assert!(!candidate.spoken_edited);
+        assert!(!candidate.written_edited);
+        assert!(!candidate.accepted);
+        let messages = crate::review::check_rules(candidate, &app.review.profile);
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.message.contains("terminal punctuation")),
+            "expected a terminal-punctuation suggestion, got: {:?}",
+            messages.iter().map(|m| &m.message).collect::<Vec<_>>()
+        );
+        // Phase 4: Keyboard editor proves editability and separation.
+        app.state = State::Paused;
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(app.review_edit.is_some());
+        app.handle_key(key(KeyCode::Char('!')));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.review_edit.is_none());
+        let candidate = &app.review.candidates[&id];
+        assert_eq!(candidate.spoken_draft, "hello world!");
+        assert_eq!(candidate.written_draft, "hello world");
+        assert!(candidate.spoken_edited);
+        assert!(!candidate.written_edited);
+        assert_eq!(candidate.human_revision, 1);
+        // Phase 5: Pin the committed segment.
+        app.handle_key(key(KeyCode::Char('n')));
+        assert_eq!(
+            app.pinned.as_ref().map(|p| p.text.as_str()),
+            Some("hello world")
+        );
+        assert_eq!(app.pinned.as_ref().map(|p| p.segment_id), Some(0));
+        // Phase 6: Explicit field and structured-segment clipboard with
+        // exact payload assertions.
+        app.handle_key(key(KeyCode::Char('y')));
+        app.handle_key(key(KeyCode::Char('W')));
+        app.handle_key(key(KeyCode::Char('Y')));
+        let log = payloads.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0], "hello world!");
+        assert_eq!(log[1], "hello world");
+        let seg: serde_json::Value = serde_json::from_str(&log[2]).unwrap();
+        assert_eq!(seg["session_id"], "s1");
+        assert_eq!(seg["segment_id"], 0);
+        assert_eq!(seg["spoken"], "hello world!");
+        assert_eq!(seg["written"], "hello world");
+        assert_eq!(seg["model"], "nemo:parakeet-tdt-v3");
+        assert_eq!(seg["revision"], 2);
+        assert_eq!(seg["degraded"], false);
+        assert_eq!(seg["human_revision"], 1);
+        assert_eq!(seg["accepted"], false);
+        drop(log);
+        // Phase 7: Visible degraded state.
+        // A degraded commit (Nemotron fallback due to timeout) is visible
+        // in the transcript and the review candidate.
+        app.state = State::Listening;
+        app.handle_message(Message::JsonLine(
+            ev(
+                4,
+                1,
+                0,
+                "model_final",
+                "nemo:nemotron-streaming-en",
+                "fallback",
+            )
+            .build(),
+        ));
+        app.handle_message(Message::JsonLine(
+            ev_degraded(
+                5,
+                1,
+                0,
+                "committed",
+                "nemo:nemotron-streaming-en",
+                "fallback",
+                "timeout",
+            )
+            .build(),
+        ));
+        assert_eq!(app.transcript.degraded_count, 1);
+        assert_eq!(
+            app.transcript.last_degradation_reason.as_deref(),
+            Some("timeout")
+        );
+        let degraded_id = crate::review::CandidateId::new("s1", 1);
+        let degraded_candidate = &app.review.candidates[&degraded_id];
+        assert!(degraded_candidate.evidence.degraded);
+        assert_eq!(
+            degraded_candidate.evidence.degradation_reason.as_deref(),
+            Some("timeout")
+        );
+        // Phase 8: Visible reset.
+        // Esc from Failed/Completed resets to Idle, clearing error and
+        // copy_status but retaining the pin (a human review choice).
+        app.state = State::Completed;
+        app.error = Some("stale error".to_owned());
+        app.copy_status = Some(CopyStatus::Copied { characters: 5 });
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.state, State::Idle);
+        assert!(app.error.is_none());
+        assert!(app.copy_status.is_none());
+        assert!(
+            app.pinned.is_some(),
+            "pin must survive reset (human review choice)"
+        );
     }
 }

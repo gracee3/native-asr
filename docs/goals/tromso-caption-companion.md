@@ -33,5 +33,12 @@ commit and PR. Deterministic tests must cover success and degraded paths without
 PipeWire, models, or private audio. Hardware/model-dependent demonstrations are
 reported separately and cannot be fabricated.
 
+WP5 closure: the in-crate scenario test proves revalidation, revision/correction
+ordering, spoken/written draft separation, rule suggestions, pin, field and
+structured-segment clipboard, degraded, and reset. Journal durability is
+composed with `tests/cascade-smoke` (real cascade binary), not faked in the
+TUI. All events are synthetic; no live hardware, model, audio, or network
+actions. Campaigns 2–4 remain deferred.
+
 Campaigns 2–4 are deferred: replay consensus; speaker continuity/overlap
 assistance; and optional, separately authorized SuperAnnotate integration.
