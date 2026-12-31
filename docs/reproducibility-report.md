@@ -84,6 +84,19 @@ thermal acceptance threshold. Audit directories are private and contain
 events, results, and committed text only. Raw events, audits, and generated
 public-corpus WAV fixtures remain external to Git.
 
+### README TUI screenshots
+
+The README captures the Rust TUI's terminal output while replaying the first
+65 and 68 events, respectively, from
+`t14-v0.1.0-rerun-librispeech-test-clean-100-loopback`. The virtual source
+name shown in the screenshots is a demo label. The replay uses the
+`test-clean` schema 2 fixture, WAV SHA-256
+`6566df256de29100308f7ce33cbf43a763c8d7fdf0cdcb1bcf3fca163c31551c`,
+and source run revision `8f6ef4e4a2fcf7e3e5ed5a7fea164353ae4a57d2`.
+The corpus is [LibriSpeech](https://www.openslr.org/12/), CC BY 4.0.
+The [dataset lock](../manifests/datasets.lock) records release
+`SLR12-2017-10-03` and the original archive digest.
+
 ### Rejected run and regression evidence
 
 The first full loopback attempt,

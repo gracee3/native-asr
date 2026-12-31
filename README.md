@@ -22,6 +22,10 @@ pause. The live TUI currently uses Nemotron for partial text and Parakeet for
 phrase correction. See the [benchmark instructions](docs/benchmarking.md#cohere-nano-phrase-evaluation)
 and [T14 results](docs/reproducibility-report.md#2026-12-31-t14-cohere-nano-phrase-evaluation).
 
+![Rust terminal UI showing committed LibriSpeech phrases and an active cyan provisional line](docs/images/tui-provisional.png)
+
+*The Rust terminal UI replaying a public LibriSpeech session. Nemotron updates the cyan line as speech arrives.*
+
 ## Choose a workflow
 
 | | Long-form ensemble | Interactive cascade |
@@ -133,6 +137,11 @@ serial, then revalidates that identity immediately before capture. It never
 falls back to the PipeWire default source. Committed text is unmarked, text
 awaiting correction is labeled `… correcting`, active text is labeled
 `~ provisional`, and fallback commits are labeled `! degraded`.
+
+![Rust terminal UI showing a finalized LibriSpeech phrase awaiting correction in yellow](docs/images/tui-correcting.png)
+
+*The same phrase is now awaiting Parakeet correction. Both screenshots use a
+demo source and replay [public LibriSpeech benchmark events](docs/reproducibility-report.md#readme-tui-screenshots).*
 
 Use arrows or `j`/`k` to select, `r` to refresh, `a` to enter an optional new
 audit destination, and `Enter` or `s` to start. While listening, `s` requests a
