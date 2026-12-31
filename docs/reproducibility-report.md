@@ -330,3 +330,24 @@ A smoke run through the checked-in evaluator used the first 30 utterances
 of each selection. It returned 30 of 30 nonempty results on each split.
 Clean WER was 4.02% (9/224) at 315 ms p95. Other WER was 3.90% (9/231)
 at 323 ms p95.
+
+### Same-input Parakeet comparison
+
+The checked-in evaluator ran both models on the first 30 clips per split
+using the prepared manifests above and the same English WER normalizer.
+Parakeet TDT v3 Q8 used model commit
+`541d1f99c6b0c3cd0b11a95167540bb8edefd82b` and the local NeMo release image
+`sha256:a170c7810eb41f5d5f3ec5fb7022709aa3bf6276a04964473c98a76665217250`.
+The container ran with networking disabled and read-only audio and model
+mounts. Both models returned nonempty text for every clip.
+
+| Split | Cohere errors / words (WER) | Parakeet errors / words (WER) | Cohere decode p95 / max |
+|---|---:|---:|---:|
+| `test-clean` | 9 / 224 (4.02%) | 9 / 224 (4.02%) | 328 / 333 ms |
+| `test-other` | 9 / 231 (3.90%) | 4 / 231 (1.73%) | 326 / 349 ms |
+
+Cohere's warm decode RTF was 0.093 / 0.092. Parakeet's batch wall RTF was
+0.134 / 0.137, including container startup and model load. A shared worker
+protocol and paced replay are needed to compare live correction latency.
+This small sample supports keeping Parakeet as the default while evaluating
+Cohere as an optional corrector.
