@@ -1,6 +1,7 @@
 # native-asr
 
-**Status:** Released (`v0.1.0`) and actively maintained. The Rust streaming TUI described below is post-release work and remains unreleased until the next tag.
+**Status:** The latest tagged release is `v0.1.0`. The Rust live transcription
+TUI and the experimental Cohere Nano CPU evaluation are available from source.
 
 Offline, CPU-only speech recognition for long recordings and live English
 transcription. `native-asr` provides two complete workflows on ordinary x86-64
@@ -13,6 +14,13 @@ Linux hardware:
 
 Inference is local. Containers run without network access, model weights remain
 on the host, and source recordings are mounted read-only.
+
+Cohere Transcribe 2 Nano INT8 is available for an experimental CPU phrase
+benchmark. On this project's T14 it decoded three-second LibriSpeech clips in
+about 0.33 seconds at p95. It is being evaluated for phrase correction after a
+pause. The live TUI currently uses Nemotron for partial text and Parakeet for
+phrase correction. See the [benchmark instructions](docs/benchmarking.md#cohere-nano-phrase-evaluation)
+and [T14 results](docs/reproducibility-report.md#2026-12-31-t14-cohere-nano-phrase-evaluation).
 
 ## Choose a workflow
 

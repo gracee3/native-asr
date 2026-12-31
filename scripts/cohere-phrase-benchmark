@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+source "$script_dir/lib/paths.sh"
+export HF_HUB_OFFLINE=1
+exec "${NATIVE_ASR_COHERE_PYTHON:-python3}" "$script_dir/lib/cohere_phrase_benchmark.py" "$@"

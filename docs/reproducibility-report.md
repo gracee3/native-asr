@@ -295,3 +295,38 @@ The official Moonshine v0.1.1 Small Streaming component catalog currently
 installs 247,255,694 bytes across eight locked files, rather than the earlier
 approximate 165 MB planning figure. The lock records the observed file sizes and
 digests, and that verified upstream tree is what these results used.
+
+## 2026-12-31 T14 Cohere Nano phrase evaluation
+
+Cohere Transcribe 2 Nano INT8 was evaluated on the i5-1145G7 T14 using
+`onnx-asr 0.14.0`, `ONNX Runtime 1.32.0` CPU execution with two intra-op
+threads and one inter-op thread, and English verbatim decoding.
+The locked export revision is
+`973ca64d832712b3f731cf6c3aa6e36235400fe4`. The model was loaded once and
+reused for both splits. Peak process RSS was approximately 1 GiB.
+
+The evaluation used 100 complete, approximately three-second utterances
+per LibriSpeech split, selected by distance from three seconds and then by
+SHA-256 of the utterance ID. The corpus is CC BY 4.0, revision
+`SLR12-2017-10-03`, with archive digests in
+[the dataset lock](../manifests/datasets.lock). The prepared manifest digests
+are shown below. WER uses `english-upper-apostrophe-v1`.
+
+| Split | Errors / words | WER | Decode p95 / max | Decode RTF |
+|---|---:|---:|---:|---:|
+| `test-clean` | 27 / 759 | 3.56% | 331 / 359 ms | 0.094 |
+| `test-other` | 35 / 810 | 4.32% | 333 / 453 ms | 0.098 |
+
+- `test-clean` manifest SHA-256 `5f3f12aab8f50f668cf2471f809a084dba33c43d34c37953f12f86e84a111fb6`
+- `test-other` manifest SHA-256 `664e00c9e19903e737fdd0864b720c367f39387b62b0b157884e1341c835fc33`
+
+All 200 decodes returned text. Decode timings include per-file WAV input and
+exclude model load. The input clips use corpus utterance boundaries. The live
+cascade uses Nemotron endpoints, right context, and runs its first pass
+concurrently with the corrector, so its published WER and latency are measured
+at a different boundary.
+
+A smoke run through the checked-in evaluator used the first 30 utterances
+of each selection. It returned 30 of 30 nonempty results on each split.
+Clean WER was 4.02% (9/224) at 315 ms p95. Other WER was 3.90% (9/231)
+at 323 ms p95.

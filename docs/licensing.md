@@ -22,7 +22,7 @@ host tools, evaluation datasets, or their accompanying metadata.
   them. Operating-system packages in the images remain governed by their own
   package licenses.
 
-Model licenses in the current catalog include MIT, CC BY 4.0, the NVIDIA Open
+Model licenses in the current catalog include MIT, Apache 2.0, CC BY 4.0, the NVIDIA Open
 Model License, and OpenMDW 1.1. Dataset assets are currently CC BY 4.0. Run
 `just list-models` and inspect the lockfiles for the exact artifact you intend
 to use or redistribute.
