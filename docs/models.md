@@ -108,7 +108,10 @@ recorded-audio ensemble is never called from the interactive critical path. No
 role changes the storage rule: every weight file stays host-managed and is
 mounted read-only rather than copied into an image.
 
-All existing locked aliases remain available for direct transcription and
-reproducibility work. Adding models is shelved: the active roadmap is client
-delivery for the accepted long-form and English streaming defaults, not model
-catalog expansion. Diarization and LLM adjudication are likewise not planned.
+## Experimental Cohere Nano evaluation
+
+`onnx:cohere-transcribe-2-nano` is a locked Apache-2.0 INT8 ONNX export.
+Its seven-file tree occupies about 467 MiB, excluding the optional fetch cache.
+Use the [phrase benchmark](benchmarking.md#cohere-nano-phrase-evaluation) to
+evaluate it on cached public speech. The production workflows use their
+existing model roles.

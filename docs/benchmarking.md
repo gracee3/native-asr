@@ -113,3 +113,30 @@ The initial two-model full `test-clean` records are versioned separately in
 [`benchmarks/published/2026-08-09-librispeech-test-clean-pair`](../benchmarks/published/2026-08-09-librispeech-test-clean-pair/README.md).
 Generated ledgers remain external by default; only reviewed snapshots derived
 from public evaluation corpora belong in that directory.
+
+## Cohere Nano phrase evaluation
+
+The experimental evaluator takes prepared, cached public LibriSpeech audio
+only. It selects the complete utterances nearest three seconds, using the
+same ordering as the interactive fixture generator. It decodes each clip
+individually with a persistent CPU session in English verbatim mode. It emits
+aggregate JSON with WER, model load time, per-phrase latency summaries and
+decode real-time factor. No transcript text or audio is written by the
+evaluator.
+
+```bash
+just model onnx:cohere-transcribe-2-nano
+python3 -m venv /data/native-asr-cohere/venv
+/data/native-asr-cohere/venv/bin/pip install 'onnx-asr==0.14.0' 'onnxruntime==1.32.0' 'numpy==2.6.0'
+NATIVE_ASR_COHERE_PYTHON=/data/native-asr-cohere/venv/bin/python \
+  scripts/cohere-phrase-benchmark librispeech-test-clean --limit 30
+```
+
+The evaluator loads the exact local INT8 tree and requires a verified model.
+With an existing local `asr-nemo-speech` image and verified Parakeet weights,
+append `--compare-parakeet` to score the identical clips using the standard
+native batch adapter. Its batch wall time includes container startup and model
+loading, while Cohere decode time is measured after model loading. The WERs
+use the same references and normalizer. For live acceptance, measure endpoint
+timing, concurrent decode, correction queue behavior and degraded commits
+through the cascade.

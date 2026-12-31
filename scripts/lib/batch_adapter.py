@@ -100,12 +100,14 @@ def _runtime_json_payload(path: Path) -> dict:
         return json.loads("".join(normalized))
 
 
-def _container_base(runtime: str, models: Path, input_dir: Path, output_dir: Path) -> list[str]:
-    image = {"sherpa-onnx": "asr-sherpa-onnx", "nemo-speech": "asr-nemo-speech",
+def _container_base(runtime: str, models: Path, input_dir: Path, output_dir: Path,
+                    *, local_image: str | None = None) -> list[str]:
+    image = local_image or {"sherpa-onnx": "asr-sherpa-onnx", "nemo-speech": "asr-nemo-speech",
              "moonshine": "asr-moonshine", "whisper-cpp": "asr-whisper-cpp"}[runtime]
     user = "65532:65532" if os.getuid() == 0 else f"{os.getuid()}:{os.getgid()}"
     return [
         os.environ.get("NATIVE_ASR_CONTAINER_ENGINE", "docker"), "run", "--rm", "--network", "none",
+        *(["--pull=never"] if local_image else []),
         "--user", user,
         "--mount", f"type=bind,source={(models / runtime).resolve()},target=/models,readonly",
         "--mount", f"type=bind,source={input_dir.resolve()},target=/audio,readonly",
@@ -259,7 +261,7 @@ def _sherpa_parakeet_chunks(file: Path) -> list[Path]:
 
 
 def run_batch(record: dict[str, str], utterances: list[dict], models: Path,
-              cache: Path, threads: int) -> BatchResult:
+              cache: Path, threads: int, *, local_image: str | None = None) -> BatchResult:
     batch_root = cache / "bench-batch"
     batch_root.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="run.", dir=batch_root))
@@ -274,7 +276,7 @@ def run_batch(record: dict[str, str], utterances: list[dict], models: Path,
             except OSError:
                 shutil.copy2(row["prepared_path"], target)
             files.append(target)
-        base = _container_base(record["runtime"], models, input_dir, output_dir)
+        base = _container_base(record["runtime"], models, input_dir, output_dir, local_image=local_image)
         groups = ([(files, False)] if record["alias"] != "sherpa:parakeet-unified-en" else
                   _sherpa_parakeet_groups(files, utterances))
         started = time.monotonic()

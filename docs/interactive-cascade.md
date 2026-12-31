@@ -30,10 +30,10 @@ The English interactive path is a two-pass cascade:
 
 The deterministic three-model recorded-audio ensemble remains a separate
 offline feature. It is not called from the interactive critical path.
-All existing aliases remain supported for direct and reproducibility use, but
-additional-model work is shelved. LLM adjudication and diarization are not
-planned. GPU execution and additional full-corpus benchmarking remain outside
-the current release.
+Model candidates can be evaluated independently on public fixtures. Cohere
+Nano is currently available through the
+[phrase benchmark](benchmarking.md#cohere-nano-phrase-evaluation). GPU execution
+and additional full-corpus benchmarking remain outside the current release.
 
 ## Runtime shape
 
