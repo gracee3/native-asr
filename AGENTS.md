@@ -24,6 +24,16 @@ access, but do not build images, fetch models or datasets, process audio, access
 PipeWire, run benchmarks, or start Docker without separate explicit
 authorization.
 
+## tmux workspace layout
+
+- Keep tmux use simple. Create new panes in the existing session and window so
+  they remain easy to see or select, then split or rotate that window's layout
+  as needed.
+- Do not recreate legacy `qwen38` sessions, windows, pane assignments, or
+  related layout conventions.
+- Do not move panes between tmux windows. Pane moves are unreliable in this
+  environment; create a new pane in the intended window instead.
+
 ## Privacy, provenance, and delivery
 
 - Never commit private audio or transcripts, model weights, tokens, local
