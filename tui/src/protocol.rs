@@ -347,6 +347,52 @@ mod tests {
     }
 
     #[test]
+    fn rejects_stale_and_skipped_revisions() {
+        // A revision that skips ahead of the expected next revision is stale
+        // and must be rejected, even when the sequence is contiguous.
+        let mut validator = Validator::default();
+        validator
+            .parse_and_validate(&line(0, 0, 0, "provisional", NEMOTRON, "hel"))
+            .unwrap();
+        assert!(
+            validator
+                .parse_and_validate(&line(1, 0, 2, "model_final", NEMOTRON, "hello"))
+                .unwrap_err()
+                .contains("revision")
+        );
+
+        // A revision that repeats an already-consumed value is also stale.
+        let mut validator = Validator::default();
+        validator
+            .parse_and_validate(&line(0, 0, 0, "provisional", NEMOTRON, "hel"))
+            .unwrap();
+        assert!(
+            validator
+                .parse_and_validate(&line(1, 0, 0, "model_final", NEMOTRON, "hello"))
+                .unwrap_err()
+                .contains("revision")
+        );
+
+        // A late correction revision that does not match the selected revision
+        // is rejected as a noncanonical commit.
+        let mut validator = Validator::default();
+        validator
+            .parse_and_validate(&line(0, 0, 0, "model_final", NEMOTRON, "hello"))
+            .unwrap();
+        validator
+            .parse_and_validate(&line(1, 0, 1, "model_final", PARAKEET, "hello world"))
+            .unwrap();
+        let stale_commit =
+            String::from_utf8(line(2, 0, 0, "committed", PARAKEET, "hello world")).unwrap();
+        assert!(
+            validator
+                .parse_and_validate(stale_commit.as_bytes())
+                .unwrap_err()
+                .contains("noncanonical")
+        );
+    }
+
+    #[test]
     fn rejects_changed_session_noninteractive_and_unordered_commit() {
         let mut validator = Validator::default();
         validator

@@ -1,7 +1,11 @@
 mod app;
+mod clipboard;
 mod pipewire;
+mod profile;
 mod protocol;
+mod review;
 mod session;
+mod spawn;
 mod ui;
 
 use app::App;
@@ -54,7 +58,8 @@ fn run() -> Result<i32, String> {
     if cfg!(debug_assertions) && env::var_os("NATIVE_ASR_TUI_TEST_PANIC").is_some() {
         panic!("requested terminal-restoration test panic");
     }
-    let mut app = App::new(env::var_os("NO_COLOR").is_some());
+    let mut app = App::new(env::var_os("NO_COLOR").is_some())
+        .map_err(|errors| format!("Tromso profile failed to load: {}", errors.join("; ")))?;
     app.refresh_sources();
     let status = loop {
         if let Some(status) = app.drain_messages() {

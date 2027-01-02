@@ -1,4 +1,5 @@
 use crate::app::{App, State};
+use crate::review;
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -36,6 +37,15 @@ pub fn render(frame: &mut Frame, app: &App) {
     );
     if app.state == State::Idle {
         render_sources(frame, app, chunks[1]);
+    } else if app.state == State::Paused && !app.review.candidates.is_empty() {
+        // Split the middle area: transcript (with pins) on the left,
+        // review candidates on the right.
+        let split = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(chunks[1]);
+        render_transcript(frame, app, split[0]);
+        render_review(frame, app, split[1]);
     } else {
         render_transcript(frame, app, chunks[1]);
     }
@@ -57,6 +67,19 @@ pub fn render(frame: &mut Frame, app: &App) {
             &format!(
                 "Explicit new directory (blank disables):\n{value}_\n\nEnter save · Esc cancel"
             ),
+        );
+    } else if let Some(buffer) = &app.review_edit {
+        let title = match buffer.field {
+            crate::app::ReviewEdit::Spoken => " Edit spoken draft ",
+            crate::app::ReviewEdit::Written => " Edit written draft ",
+            crate::app::ReviewEdit::Speaker => " Edit speaker label ",
+            crate::app::ReviewEdit::Role => " Edit role ",
+            crate::app::ReviewEdit::Sound => " Edit sound tag ",
+        };
+        modal(
+            frame,
+            title,
+            &format!("{}_\n\nEnter save · Esc cancel", buffer.value),
         );
     } else if app.confirm_cancel {
         modal(
@@ -114,6 +137,20 @@ fn render_sources(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_transcript(frame: &mut Frame, app: &App, area: Rect) {
     let mut lines = Vec::new();
+    if let Some(pinned) = &app.pinned {
+        let marker = if pinned.degraded {
+            Span::styled(
+                "⌖ pinned ! degraded ",
+                styled(app, Color::Magenta).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled(
+                "⌖ pinned ",
+                styled(app, Color::Magenta).add_modifier(Modifier::BOLD),
+            )
+        };
+        lines.push(Line::from(vec![marker, Span::raw(&pinned.text)]));
+    }
     for segment in &app.transcript.committed {
         if segment.degraded {
             lines.push(Line::from(vec![
@@ -161,6 +198,119 @@ fn render_transcript(frame: &mut Frame, app: &App, area: Rect) {
     );
 }
 
+fn render_review(frame: &mut Frame, app: &App, area: Rect) {
+    let mut lines = Vec::new();
+    if app.review.candidates.is_empty() {
+        lines.push(Line::raw("No review candidates yet."));
+    }
+    for (id, candidate) in &app.review.candidates {
+        let marker = if app.review.selected.as_ref() == Some(id) {
+            ">"
+        } else {
+            " "
+        };
+        let accept = if candidate.accepted { "✓ " } else { "" };
+        let uncertain = if candidate.uncertain { "? " } else { "" };
+        let speaker = if candidate.speaker.is_empty() {
+            "—"
+        } else {
+            candidate.speaker.as_str()
+        };
+        lines.push(Line::from(vec![
+            Span::raw(format!("{marker} {accept}{uncertain}[{id}] {speaker} ")),
+            Span::styled(format!("[{}]", candidate.role), styled(app, Color::Cyan)),
+        ]));
+        // Evidence line: session, segment, revision, model, timing, degraded.
+        let ev = &candidate.evidence;
+        let revision = ev.revision.map_or("—".to_owned(), |r| format!("rev {r}"));
+        let model = ev.model.as_deref().unwrap_or("—");
+        let timing = match (ev.audio_start_ms, ev.audio_end_ms) {
+            (Some(s), Some(e)) => format!("{s}–{e}ms"),
+            _ => "—".to_owned(),
+        };
+        let degraded = if ev.degraded {
+            Span::styled(" ! degraded", styled(app, Color::Red))
+        } else {
+            Span::raw("")
+        };
+        lines.push(Line::from(vec![
+            Span::styled("    evidence: ", styled(app, Color::DarkGray)),
+            Span::raw(format!(
+                "seg {} · {} · {} · {}{}",
+                ev.segment_id, revision, model, timing, ""
+            )),
+            degraded,
+        ]));
+        // Raw evidence text (ASR-owned, never human-edited).
+        lines.push(Line::from(vec![
+            Span::styled("    raw: ", styled(app, Color::DarkGray)),
+            Span::raw(&ev.text),
+        ]));
+        // Spoken draft (human-editable).
+        let spoken_owned = if candidate.spoken_edited || candidate.accepted {
+            " (human)"
+        } else {
+            ""
+        };
+        lines.push(Line::from(vec![
+            Span::styled("    spoken: ", styled(app, Color::Blue)),
+            Span::raw(&candidate.spoken_draft),
+            Span::styled(spoken_owned, styled(app, Color::DarkGray)),
+        ]));
+        // Written draft (human-editable).
+        let written_owned = if candidate.written_edited || candidate.accepted {
+            " (human)"
+        } else {
+            ""
+        };
+        lines.push(Line::from(vec![
+            Span::styled("    written: ", styled(app, Color::Green)),
+            Span::raw(&candidate.written_draft),
+            Span::styled(written_owned, styled(app, Color::DarkGray)),
+        ]));
+        // Sound tag if present.
+        let sound = candidate.sound.render();
+        if !sound.is_empty() {
+            lines.push(Line::from(vec![
+                Span::styled("    sound: ", styled(app, Color::Yellow)),
+                Span::raw(sound),
+            ]));
+        }
+        // Rule messages (suggestions/warnings).
+        for msg in review::check_rules(candidate, &app.review.profile) {
+            let color = match msg.kind {
+                review::RuleKind::Warning => Color::Red,
+                review::RuleKind::Suggestion => Color::Yellow,
+            };
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("    {} [{}]: ", msg.kind.label(), msg.field.label()),
+                    styled(app, color),
+                ),
+                Span::raw(msg.message),
+            ]));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(Line::raw("Waiting for speech…"));
+    }
+    let scroll = u16::try_from(
+        lines
+            .len()
+            .saturating_sub(usize::from(area.height.saturating_sub(2))),
+    )
+    .unwrap_or(u16::MAX);
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .scroll((scroll, 0))
+            .wrap(Wrap { trim: false })
+            .block(Block::default().borders(Borders::ALL).title(
+                " Review — Tab/Shift-Tab · e/w/t/o/g edit · u uncertain · a accept · y/Y copy ",
+            )),
+        area,
+    );
+}
+
 fn state_summary(app: &App) -> String {
     let source = app
         .selected
@@ -184,12 +334,21 @@ fn metrics(app: &App) -> String {
         .last_degradation_reason
         .as_deref()
         .unwrap_or("—");
+    let copy = match &app.copy_status {
+        Some(crate::app::CopyStatus::Copied { characters }) => {
+            format!("\ncopied {characters} characters")
+        }
+        Some(crate::app::CopyStatus::Failed { error }) => {
+            format!("\ncopy failed: {error}")
+        }
+        None => String::new(),
+    };
     let error = app
         .error
         .as_deref()
         .map_or(String::new(), |value| format!("\n{value}"));
     format!(
-        "partial {partial} · commit {commit} · pending {} · degraded {} · last reason {reason}{error}",
+        "partial {partial} · commit {commit} · pending {} · degraded {} · last reason {reason}{copy}{error}",
         app.transcript.pending.len(),
         app.transcript.degraded_count,
     )
@@ -199,9 +358,12 @@ fn controls(app: &App) -> &'static str {
     match app.state {
         State::Idle => "↑/↓ or j/k select · r refresh · a audit · Enter/s start · q quit",
         State::Listening => {
-            "s graceful stop · x hard cancel · q stop and quit · Ctrl-C cancel and quit"
+            "p pause · s graceful stop · x hard cancel · q stop and quit · Ctrl-C cancel and quit"
         }
-        State::Loading | State::Stopping | State::Cancelling => {
+        State::Paused => {
+            "p resume · n pin · c clear · m copy · Tab/Shift-Tab review · e/w/t/o/g edit · u uncertain · a accept · y/Y copy · q quit"
+        }
+        State::Loading | State::Stopping | State::Pausing | State::Cancelling => {
             "x hard cancel · q stop and quit · Ctrl-C cancel and quit"
         }
         State::Completed | State::Failed => "Esc return · q quit",
@@ -271,7 +433,7 @@ mod tests {
 
     #[test]
     fn snapshots_source_selector_and_audit_editor() {
-        let mut app = App::new(false);
+        let mut app = App::new(false).expect("embedded profile is valid");
         app.sources.push(Source {
             node_name: "alsa_input.test".to_owned(),
             description: "Built-in Microphone".to_owned(),
@@ -290,7 +452,7 @@ mod tests {
 
     #[test]
     fn snapshots_loading_transcript_degradation_and_no_color() {
-        let mut app = App::new(false);
+        let mut app = App::new(false).expect("embedded profile is valid");
         app.state = State::Loading;
         app.transcript.committed.push(TextSegment {
             segment_id: 0,
@@ -331,8 +493,96 @@ mod tests {
     }
 
     #[test]
+    fn snapshots_paused_pin_copy_and_clear_states() {
+        let mut app = App::new(false).expect("embedded profile is valid");
+        app.state = State::Paused;
+        app.pinned = Some(crate::app::PinnedSegment {
+            segment_id: 1,
+            text: "pinned words".to_owned(),
+            degraded: false,
+            degradation_reason: None,
+        });
+        app.transcript.committed.push(TextSegment {
+            segment_id: 2,
+            text: "committed words".to_owned(),
+            degraded: false,
+            degradation_reason: None,
+        });
+        app.copy_status = Some(crate::app::CopyStatus::Copied { characters: 12 });
+        let (text, colors) = rendered(&app, 90, 24);
+        assert!(text.contains("⌖ pinned pinned words"));
+        assert!(text.contains("copied 12 characters"));
+        assert!(text.contains("p resume · n pin · c clear · m copy"));
+        assert!(colors.contains(&Color::Magenta));
+
+        // A copy failure must be visible, not swallowed.
+        app.copy_status = Some(crate::app::CopyStatus::Failed {
+            error: "clipboard unavailable".to_owned(),
+        });
+        let (text, _) = rendered(&app, 90, 24);
+        assert!(text.contains("copy failed: clipboard unavailable"));
+
+        // A cleared transcript while paused shows the waiting line.
+        app.copy_status = None;
+        app.transcript = crate::protocol::Transcript::default();
+        app.pinned = None;
+        let (text, _) = rendered(&app, 90, 24);
+        assert!(text.contains("Waiting for speech…"));
+    }
+
+    #[test]
+    fn snapshots_paused_review_split_with_evidence_and_rules() {
+        let mut app = App::new(false).expect("embedded profile is valid");
+        app.state = State::Paused;
+        // A pinned segment and a committed segment remain visible in the
+        // transcript pane (left side of the split).
+        app.pinned = Some(crate::app::PinnedSegment {
+            segment_id: 0,
+            text: "pinned words".to_owned(),
+            degraded: false,
+            degradation_reason: None,
+        });
+        app.transcript.committed.push(TextSegment {
+            segment_id: 0,
+            text: "committed words".to_owned(),
+            degraded: false,
+            degradation_reason: None,
+        });
+        // Seed a review candidate from committed evidence.
+        app.review.upsert_committed(crate::review::Evidence {
+            session_id: "s".to_owned(),
+            segment_id: 0,
+            text: "raw evidence".to_owned(),
+            degraded: true,
+            degradation_reason: Some("timeout".to_owned()),
+            audio_start_ms: Some(0),
+            audio_end_ms: Some(100),
+            model: Some("nemo:nemotron-streaming-en".to_owned()),
+            revision: Some(3),
+        });
+        let (text, colors) = rendered(&app, 120, 24);
+        // Transcript pane (left) still shows the pin and committed text.
+        assert!(text.contains("⌖ pinned pinned words"));
+        assert!(text.contains("committed words"));
+        // Review pane (right) shows the candidate with evidence metadata.
+        assert!(text.contains("s#0"));
+        assert!(text.contains("raw: raw evidence"));
+        assert!(text.contains("spoken: raw evidence"));
+        assert!(text.contains("written: raw evidence"));
+        assert!(text.contains("rev 3"));
+        assert!(text.contains("nemo:nemotron-streaming-en"));
+        assert!(text.contains("0–100ms"));
+        assert!(text.contains("! degraded"));
+        // The role is not in the profile vocabulary, so a rule warning shows.
+        assert!(text.contains("role_unknown"));
+        assert!(colors.contains(&Color::Red));
+        // The UI advertises the per-field copy keys y/W/T/O/G/Y.
+        assert!(text.contains("y/Y copy"));
+    }
+
+    #[test]
     fn snapshots_failure_confirmation_and_narrow_terminal() {
-        let mut app = App::new(false);
+        let mut app = App::new(false).expect("embedded profile is valid");
         app.state = State::Failed;
         app.error = Some("wrapper failed".to_owned());
         let (text, _) = rendered(&app, 80, 24);
@@ -345,5 +595,32 @@ mod tests {
         let (text, _) = rendered(&app, 59, 14);
         assert!(text.contains("Terminal too small"));
         assert!(text.contains("60×15"));
+    }
+
+    #[test]
+    fn snapshots_idle_after_source_invalidation_shows_selector() {
+        // After source_invalidated, the app is in Idle with a source list
+        // and an error. The UI must show the source selector controls and
+        // the source list, not the paused controls.
+        let mut app = App::new(false).expect("embedded profile is valid");
+        app.state = State::Idle;
+        app.error = Some("The selected source disappeared or changed. Select it again.".to_owned());
+        app.sources = vec![crate::pipewire::Source {
+            node_name: "other.source".to_owned(),
+            description: "Other".to_owned(),
+            serial: "99".to_owned(),
+            is_virtual: false,
+        }];
+        app.selected = Some(0);
+        let (text, _) = rendered(&app, 90, 24);
+        // Idle controls are visible (source selector), not paused controls.
+        assert!(text.contains("↑/↓ or j/k select"));
+        assert!(text.contains("Enter/s start"));
+        // The source list is rendered.
+        assert!(text.contains("other.source"));
+        // The error is visible.
+        assert!(text.contains("disappeared"));
+        // Paused controls must NOT be present.
+        assert!(!text.contains("p resume"));
     }
 }

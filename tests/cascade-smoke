@@ -109,24 +109,34 @@ jq -s -e '
        | .degraded == true and .degradation_reason == "queue_overload")
 ' "$work/overload.jsonl" >/dev/null
 
+# Model provenance: the strict versioned contract is validated before any
+# audit staging, so every malformed input fails closed with no published
+# destination and no private staging left behind.
+prov_header='native-asr-model-provenance|1'
+prov_nemo='nemo-nemotron-streaming-en-q8|nemo:nemotron-streaming-en|nemo-speech|https://huggingface.co/nvidia/nemotron-speech-streaming-en-0.6b/resolve/ebe59e5a817142986528bbbee5dba8db7b38ed50/nemotron-speech-streaming-en-0.6b.q8_0.gguf|ebe59e5a817142986528bbbee5dba8db7b38ed50|nemo-speech/nemotron-streaming-en/nemotron-speech-streaming-en-0.6b.q8_0.gguf|d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d'
+prov_para='nemo-parakeet-tdt-v3-q8|nemo:parakeet-tdt-v3|nemo-speech|https://huggingface.co/nvidia/parakeet-tdt-v3/resolve/541d1f99c6b0c3cd0b11a95167540bb8edefd82b/parakeet-tdt-0.6b-v3.q8_0.gguf|541d1f99c6b0c3cd0b11a95167540bb8edefd82b|nemo-speech/parakeet-tdt-v3/parakeet-tdt-0.6b-v3.q8_0.gguf|e3880d0aaaaf2c308ea2c35016b2b895c423eb3fda924c1b463d1c19b7f4d32e'
+prov_args=(--model-provenance-record "$prov_header" \
+  --model-provenance-record "$prov_nemo" --model-provenance-record "$prov_para")
+
 audit=$work/session.audit
 head -c 20480 "$work/audio.f32" |
   "$work/cascade" --jsonl --worker "$work/worker" --nemotron fake --parakeet fake \
-    --audit "$audit" > "$work/audit.stdout"
+    --audit "$audit" "${prov_args[@]}" > "$work/audit.stdout"
 [[ $(stat -c '%a' "$audit") == 700 ]]
 [[ $(stat -c '%a' "$audit/events.jsonl") == 600 ]]
 [[ $(stat -c '%a' "$audit/result.json") == 600 ]]
 [[ $(stat -c '%a' "$audit/transcript.txt") == 600 ]]
 cmp "$work/audit.stdout" "$audit/events.jsonl"
 jq -e '
-  .status == "complete" and .segments == 1 and .degraded_segments == 0
+  .schema_version == 1
+  and .status == "complete" and .segments == 1 and .degraded_segments == 0
   and .nemotron_loads == 1 and .parakeet_loads == 1
 ' "$audit/result.json" >/dev/null
 grep -Fqx 'parakeet segment 1' "$audit/transcript.txt"
 
 if head -c 20480 "$work/audio.f32" |
     "$work/cascade" --jsonl --worker "$work/worker" --nemotron fake --parakeet fake \
-      --audit "$audit" > "$work/overwrite.stdout" 2> "$work/overwrite.stderr"; then
+      --audit "$audit" "${prov_args[@]}" > "$work/overwrite.stdout" 2> "$work/overwrite.stderr"; then
   printf '%s\n' 'expected audit no-overwrite check to fail' >&2
   exit 1
 fi
@@ -135,7 +145,7 @@ grep -Fq 'audit destination already exists' "$work/overwrite.stderr"
 cancel_audit=$work/cancelled.audit
 set +e
 sleep 5 | "$work/cascade" --jsonl --worker "$work/worker" --nemotron fake --parakeet fake \
-  --audit "$cancel_audit" > "$work/cancel.stdout" 2> "$work/cancel.stderr" &
+  --audit "$cancel_audit" "${prov_args[@]}" > "$work/cancel.stdout" 2> "$work/cancel.stderr" &
 cancel_pid=$!
 sleep 0.2
 kill -INT "$cancel_pid"
@@ -145,5 +155,178 @@ set -e
 [[ $cancel_status == 130 ]]
 [[ ! -e $cancel_audit ]]
 grep -Fq 'cascade: cancelled' "$work/cancel.stderr"
+
+# Malformed provenance fails closed with no published destination and no
+# private staging left behind.
+run_provenance_case() {
+  local name=$1 expected=$2
+  shift 2
+  local audit=$work/prov-$name.audit
+  set +e
+  head -c 20480 "$work/audio.f32" |
+    "$work/cascade" --jsonl --worker "$work/worker" --nemotron fake --parakeet fake \
+      --audit "$audit" "$@" > "$work/prov-$name.stdout" 2> "$work/prov-$name.stderr"
+  local status=$?
+  set -e
+  [[ $status -ne 0 ]] || { printf '%s: expected failure\n' "$name" >&2; exit 1; }
+  [[ ! -e $audit ]] || { printf '%s: audit was published\n' "$name" >&2; exit 1; }
+  ! find "$work" -maxdepth 1 -name ".prov-$name.audit.tmp.*" -print -quit | grep -q . ||
+    { printf '%s: staging left behind\n' "$name" >&2; exit 1; }
+  grep -Fq "$expected" "$work/prov-$name.stderr"
+}
+
+run_provenance_case missing 'exactly three'
+run_provenance_case extra 'exactly three' \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record "$prov_nemo" \
+  --model-provenance-record "$prov_para" \
+  --model-provenance-record "$prov_para"
+run_provenance_case bad-header 'header is malformed' \
+  --model-provenance-record 'native-asr-model-provenance|2' \
+  --model-provenance-record "$prov_nemo" \
+  --model-provenance-record "$prov_para"
+run_provenance_case short-record 'must have 7 fields' \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record "${prov_nemo%|*}" \
+  --model-provenance-record "$prov_para"
+run_provenance_case extra-field 'must have 7 fields' \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record "$prov_nemo|extra" \
+  --model-provenance-record "$prov_para"
+run_provenance_case blank-record 'record is blank' \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record '' \
+  --model-provenance-record "$prov_para"
+run_provenance_case empty-field 'field is empty' \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record "nemo-nemotron-streaming-en-q8|nemo:nemotron-streaming-en|nemo-speech||ebe59e5a817142986528bbbee5dba8db7b38ed50|nemo-speech/nemotron-streaming-en/nemotron-speech-streaming-en-0.6b.q8_0.gguf|d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d" \
+  --model-provenance-record "$prov_para"
+run_provenance_case wrong-runtime 'runtime must be nemo-speech' \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record "${prov_nemo/nemo-speech/sherpa-onnx}" \
+  --model-provenance-record "$prov_para"
+run_provenance_case bad-hash 'sha256 must be 64 lowercase hex' \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record "${prov_nemo/d9a01898d2a611c8764e23a1c2f45e70bbd5a425dc4de93692ac951dd603812d/D9A01898D2A611C8764E23A1C2F45E70BBd5A425DC4DE93692AC951DD603812D}" \
+  --model-provenance-record "$prov_para"
+run_provenance_case duplicate-alias 'alias is duplicated' \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record "$prov_nemo" \
+  --model-provenance-record "$prov_nemo"
+run_provenance_case missing-alias 'missing alias' \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record "$prov_nemo" \
+  --model-provenance-record "${prov_para/nemo:parakeet-tdt-v3/nemo:other}"
+# A trailing argument after the third record is a fourth record: the strict
+# three-argument contract rejects it before any session work.
+run_provenance_case trailing-arg 'exactly three' \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record "$prov_nemo" \
+  --model-provenance-record "$prov_para" \
+  --model-provenance-record "$prov_header"
+
+# Valid provenance publishes and is embedded in result.json with the
+# artifact/model path and source/provider, serialized by the supervisor.
+prov_audit=$work/prov-valid.audit
+head -c 20480 "$work/audio.f32" |
+  "$work/cascade" --jsonl --worker "$work/worker" --nemotron fake --parakeet fake \
+    --audit "$prov_audit" \
+    --model-provenance-record "$prov_header" \
+    --model-provenance-record "$prov_nemo" \
+    --model-provenance-record "$prov_para" > "$work/prov-valid.stdout"
+[[ $(stat -c '%a' "$prov_audit") == 700 ]]
+[[ $(stat -c '%a' "$prov_audit/result.json") == 600 ]]
+jq -e '
+  .schema_version == 1
+  and .status == "complete"
+  and (.models | length == 2)
+  and ([.models[].alias] == ["nemo:nemotron-streaming-en", "nemo:parakeet-tdt-v3"])
+  and (all(.models[]; .runtime == "nemo-speech"))
+  and (all(.models[]; (.sha256 | test("^[0-9a-f]{64}$"))))
+  and (all(.models[]; (.model_path | startswith("nemo-speech/"))))
+  and (all(.models[]; (.source | startswith("https://huggingface.co/"))))
+  and (all(.models[]; (.artifact_id | length) > 0 and (.revision | length) > 0))
+  and (.nemotron_model_path == "fake")
+  and (.parakeet_model_path == "fake")
+' "$prov_audit/result.json" >/dev/null
+
+# Records without --audit are rejected before any session work.
+if head -c 20480 "$work/audio.f32" |
+    "$work/cascade" --jsonl --worker "$work/worker" --nemotron fake --parakeet fake \
+      --model-provenance-record "$prov_header" \
+      --model-provenance-record "$prov_nemo" \
+      --model-provenance-record "$prov_para" > "$work/prov-noaudit.stdout" \
+      2> "$work/prov-noaudit.stderr"; then
+  printf '%s\n' 'expected records without --audit to fail' >&2
+  exit 1
+fi
+grep -Fq 'requires --audit' "$work/prov-noaudit.stderr"
+
+# An abrupt supervisor crash (SIGKILL of the whole process group) leaves the
+# private staging directory behind as recoverable evidence and never publishes
+# the audit destination. Stale staging is safe for deliberate user deletion and
+# is never treated as a successful journal. A FIFO with an open writer fd
+# deliberately holds stdin open so the session cannot race to publication
+# before the kill.
+crash_audit=$work/prov-crash.audit
+crash_fifo=$work/prov-crash.fifo
+mkfifo -- "$crash_fifo"
+setsid "$work/cascade" --jsonl --worker "$work/worker" --nemotron fake --parakeet fake \
+  --audit "$crash_audit" \
+  --model-provenance-record "$prov_header" \
+  --model-provenance-record "$prov_nemo" \
+  --model-provenance-record "$prov_para" \
+  < "$crash_fifo" > "$work/prov-crash.stdout" 2> "$work/prov-crash.stderr" &
+crash_pid=$!
+crash_fd=''
+# Open the FIFO for writing: this blocks until the supervisor's read end is
+# ready, then holds stdin open so the session stays in its input loop.
+exec {crash_fd}> "$crash_fifo"
+# Failure-safe cleanup: every exit path (including an assertion failure before
+# the kill) must reap the process group and close the writer fd so the test
+# cannot orphan the supervisor or its workers. The scoped trap itself performs
+# the full cleanup and then removes the workspace, so it never relies on a
+# nested trap invocation. The original workspace-only trap is restored after
+# the crash assertions succeed; it is never cleared.
+crash_cleanup() {
+  if [[ -n $crash_fd ]]; then
+    exec {crash_fd}>&- 2>/dev/null || true
+    crash_fd=''
+  fi
+  if kill -0 "$crash_pid" 2>/dev/null; then
+    kill -KILL -- -"$crash_pid" 2>/dev/null || true
+  fi
+  wait "$crash_pid" 2>/dev/null || true
+  rm -rf -- "$work"
+}
+trap crash_cleanup EXIT
+# Wait until the audit staging directory exists (session started, not published).
+for _ in $(seq 1 200); do
+  find "$work" -maxdepth 1 -name ".prov-crash.audit.tmp.*" -print -quit | grep -q . && break
+  kill -0 "$crash_pid" 2>/dev/null || break
+  sleep 0.05
+done
+staging=$(find "$work" -maxdepth 1 -name ".prov-crash.audit.tmp.*" -print -quit)
+[[ -n $staging ]] || { printf '%s\n' 'crash staging never appeared' >&2; exit 1; }
+# SIGKILL the entire process group so no worker is orphaned, then close the
+# writer fd so the FIFO cannot outlive the test.
+kill -KILL -- -"$crash_pid" 2>/dev/null || true
+wait "$crash_pid" 2>/dev/null || true
+exec {crash_fd}>&-
+crash_fd=''
+[[ ! -e $crash_audit ]] || { printf '%s\n' 'crash published the audit' >&2; exit 1; }
+# Exactly one staging directory remains, private, with a private event log.
+[[ $(find "$work" -maxdepth 1 -name ".prov-crash.audit.tmp.*" | wc -l) -eq 1 ]]
+[[ $(stat -c '%a' "$staging") == 700 ]]
+[[ $(stat -c '%a' "$staging/events.jsonl") == 600 ]]
+# The staged result (if any) is never a successful publication.
+if [[ -f $staging/result.json ]]; then
+  ! jq -e '.status == "complete"' "$staging/result.json" >/dev/null
+fi
+rm -rf -- "$staging"
+# The crash assertions succeeded: restore the original workspace-only EXIT
+# trap so the final exit path is the plain one. The scoped trap is never
+# cleared while it is active.
+trap 'rm -rf -- "$work"' EXIT
 
 printf '%s\n' 'cascade integration smoke: ok'

@@ -105,7 +105,8 @@ void write_private_file(const fs::path& path, const std::string& content) {
 
 class Audit {
   public:
-    explicit Audit(const std::string& destination) {
+    explicit Audit(const std::string& destination, const std::string& model_provenance = "")
+        : model_provenance_(model_provenance) {
         if (destination.empty())
             return;
         target_ = fs::absolute(destination).lexically_normal();
@@ -163,7 +164,18 @@ class Audit {
             throw std::runtime_error("cannot close audit event log: " + std::string(std::strerror(errno)));
         }
         events_fd_ = -1;
-        write_private_file(stage_ / "result.json", result + "\n");
+        std::string result_with_provenance = result;
+        if (!model_provenance_.empty()) {
+            // The provenance array was validated and serialized by the
+            // supervisor before the Audit was constructed, so it is safe to
+            // splice into the flat result object before its closing brace.
+            const std::size_t last_brace = result_with_provenance.rfind('}');
+            if (last_brace == std::string::npos)
+                throw std::runtime_error("cannot embed model provenance in malformed result");
+            result_with_provenance.insert(
+                last_brace, ",\"models\":" + model_provenance_);
+        }
+        write_private_file(stage_ / "result.json", result_with_provenance + "\n");
         write_private_file(stage_ / "transcript.txt", transcript);
 
         const int stage_fd = ::open(stage_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -195,6 +207,7 @@ class Audit {
     int events_fd_ = -1;
     fs::path target_;
     fs::path stage_;
+    std::string model_provenance_;
 };
 
 class Worker {
@@ -362,6 +375,7 @@ struct Options {
     std::string nemotron = "/models/nemotron-streaming-en/nemotron-speech-streaming-en-0.6b.q8_0.gguf";
     std::string parakeet = "/models/parakeet-tdt-v3/parakeet-tdt-0.6b-v3.q8_0.gguf";
     std::string audit;
+    std::vector<std::string> model_provenance_records;
     int endpoint_ms = 800;
     int deadline_ms = 2500;
     int right_context = 1;
@@ -388,10 +402,111 @@ struct Segment {
     std::string degradation_reason;
 };
 
+// Strict, versioned model provenance contract for an audited session. The
+// host bridge passes one argument per verified record; the cascade validates
+// the set structurally and semantically and JSON-escapes every value itself.
+struct ModelProvenanceRecord {
+    std::string artifact_id;
+    std::string alias;
+    std::string runtime;
+    std::string source;
+    std::string revision;
+    std::string destination;
+    std::string sha256;
+};
+
+bool is_sha256_hex(const std::string& value) {
+    if (value.size() != 64)
+        return false;
+    for (const char c : value) {
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex)
+            return false;
+    }
+    return true;
+}
+
+std::vector<std::string> split_fields(const std::string& line) {
+    std::vector<std::string> fields;
+    std::string current;
+    for (const char c : line) {
+        if (c == '|') {
+            fields.push_back(current);
+            current.clear();
+        } else {
+            current.push_back(c);
+        }
+    }
+    fields.push_back(current);
+    return fields;
+}
+
+// native-asr-model-provenance|1
+// artifact_id|alias|runtime|source|revision|destination|sha256
+// Exactly two nonblank record lines, exactly 7 fields each, all nonempty,
+// runtime nemo-speech, sha256 64 lowercase hex, aliases exactly once each.
+std::vector<ModelProvenanceRecord> parse_model_provenance(
+    const std::vector<std::string>& lines) {
+    if (lines.size() != 3)
+        throw std::runtime_error(
+            "model provenance must be a header plus exactly two record lines");
+    if (lines[0] != "native-asr-model-provenance|1")
+        throw std::runtime_error("model provenance header is malformed");
+    std::vector<ModelProvenanceRecord> records;
+    for (const std::string& line : {lines[1], lines[2]}) {
+        if (trim(line).empty())
+            throw std::runtime_error("model provenance record is blank");
+        const std::vector<std::string> fields = split_fields(line);
+        if (fields.size() != 7)
+            throw std::runtime_error("model provenance record must have 7 fields");
+        for (const std::string& field : fields)
+            if (field.empty())
+                throw std::runtime_error("model provenance field is empty");
+        if (fields[2] != "nemo-speech")
+            throw std::runtime_error("model provenance runtime must be nemo-speech");
+        if (!is_sha256_hex(fields[6]))
+            throw std::runtime_error("model provenance sha256 must be 64 lowercase hex");
+        for (const auto& existing : records)
+            if (existing.alias == fields[1])
+                throw std::runtime_error("model provenance alias is duplicated: " + fields[1]);
+        records.push_back({fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6]});
+    }
+    const std::vector<std::string> required = {"nemo:nemotron-streaming-en", "nemo:parakeet-tdt-v3"};
+    for (const std::string& alias : required) {
+        bool found = false;
+        for (const auto& record : records)
+            if (record.alias == alias)
+                found = true;
+        if (!found)
+            throw std::runtime_error("model provenance is missing alias: " + alias);
+    }
+    return records;
+}
+
+std::string serialize_model_provenance(const std::vector<ModelProvenanceRecord>& records) {
+    std::ostringstream out;
+    out << "[";
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        const auto& record = records[i];
+        if (i > 0)
+            out << ",";
+        out << "{\"artifact_id\":\"" << json_escape(record.artifact_id)
+            << "\",\"alias\":\"" << json_escape(record.alias)
+            << "\",\"runtime\":\"" << json_escape(record.runtime)
+            << "\",\"source\":\"" << json_escape(record.source)
+            << "\",\"revision\":\"" << json_escape(record.revision)
+            << "\",\"model_path\":\"" << json_escape(record.destination)
+            << "\",\"sha256\":\"" << json_escape(record.sha256) << "\"}";
+    }
+    out << "]";
+    return out.str();
+}
+
 class Cascade {
   public:
     explicit Cascade(Options options)
-        : options_(std::move(options)), audit_(options_.audit) {
+        : options_(std::move(options)),
+          audit_(options_.audit, model_provenance_json(options_)) {
         nemotron_.configure(
             options_.worker,
             {"stream", options_.nemotron, "--endpoint-ms", std::to_string(options_.endpoint_ms),
@@ -402,6 +517,21 @@ class Cascade {
         session_id_ = "cascade-" + std::to_string(
                                       std::chrono::duration_cast<std::chrono::microseconds>(wall).count()) +
                       "-" + std::to_string(::getpid());
+    }
+
+    static std::string model_provenance_json(const Options& options) {
+        if (options.audit.empty()) {
+            if (!options.model_provenance_records.empty())
+                throw std::runtime_error(
+                    "--model-provenance-record requires --audit");
+            return "";
+        }
+        if (options.model_provenance_records.size() != 3)
+            throw std::runtime_error(
+                "--audit requires exactly three --model-provenance-record arguments "
+                "(header plus two records)");
+        return serialize_model_provenance(
+            parse_model_provenance(options.model_provenance_records));
     }
 
     int run() {
@@ -493,7 +623,7 @@ class Cascade {
         const double system_seconds = seconds(self_usage.ru_stime) + seconds(child_usage.ru_stime);
         const std::uint64_t audio_ms = total_samples_ * 1000ULL / kSampleRate;
         std::ostringstream result;
-        result << "{\"session_id\":\"" << json_escape(session_id_)
+        result << "{\"schema_version\":1,\"session_id\":\"" << json_escape(session_id_)
                << "\",\"status\":\"complete\",\"segments\":" << committed_segments_
                << ",\"degraded_segments\":" << degraded_segments_
                << ",\"audio_ms\":" << audio_ms
@@ -510,7 +640,10 @@ class Cascade {
                << ",\"acoustic_shift_ms\":" << options_.acoustic_shift_ms
                << ",\"acoustic_tail_ms\":" << options_.acoustic_tail_ms
                << ",\"paced\":" << (options_.pace ? "true" : "false")
-               << ",\"right_context_frames\":" << options_.right_context << "}";
+               << ",\"right_context_frames\":" << options_.right_context
+               << ",\"nemotron_model_path\":\"" << json_escape(options_.nemotron)
+               << "\",\"parakeet_model_path\":\"" << json_escape(options_.parakeet)
+               << "\"}";
         audit_.publish(result.str(), transcript_);
         return 0;
     }
@@ -919,6 +1052,9 @@ void usage(const char* argv0) {
         "  --jsonl                 emit canonical JSONL instead of the terminal viewer\n"
         "  --pace                  pace stdin by its 16 kHz sample clock\n"
         "  --audit DIR             atomically publish a private audit bundle\n"
+        "  --model-provenance-record LINE\n"
+        "                            verified provenance line; exactly three with --audit:\n"
+        "                            header, then one record per model\n"
         "  --endpoint-ms N         token-silence endpoint threshold (default: 800)\n"
         "  --deadline-ms N         Parakeet correction deadline (default: 2500)\n"
         "  --right-context N       RNNT encoder frames (default: 1, about 160 ms)\n"
@@ -940,6 +1076,8 @@ Options parse_options(int argc, char** argv) {
             options.pace = true;
         else if (arg == "--audit" && i + 1 < argc)
             options.audit = argv[++i];
+        else if (arg == "--model-provenance-record" && i + 1 < argc)
+            options.model_provenance_records.push_back(argv[++i]);
         else if (arg == "--endpoint-ms" && i + 1 < argc)
             options.endpoint_ms = std::atoi(argv[++i]);
         else if (arg == "--deadline-ms" && i + 1 < argc)
